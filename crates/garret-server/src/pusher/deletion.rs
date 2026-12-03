@@ -6,7 +6,7 @@
 //! an orphan for the sweep, never a row without a blob.
 
 use crate::{
-    inflight::{Busy, Claim, InFlight},
+    inflight::{Claim, InFlight, Kind},
     storage::{self, Storage},
 };
 use anyhow::Result;
@@ -27,10 +27,10 @@ impl Deletion {
         let claims = hashes
             .iter()
             .map(|hash| {
-                in_flight.claim_delete(hash).map_err(|busy| {
-                    let doing = match busy {
-                        Busy::Uploading => "uploaded",
-                        Busy::Deleting => "deleted",
+                in_flight.claim_delete(hash).map_err(|held| {
+                    let doing = match held {
+                        Kind::Upload => "uploaded",
+                        Kind::Delete => "deleted",
                     };
                     anyhow::anyhow!("{hash} is being {doing}; nothing was deleted, retry")
                 })

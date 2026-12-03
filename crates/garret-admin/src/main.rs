@@ -134,7 +134,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Key(KeyCommand::Generate { name, out }) => {
-            let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+            let key = ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng);
             // Nix's format: name:base64(seed ++ public), the whole 64 bytes.
             let mut material = key.to_bytes().to_vec();
             material.extend_from_slice(&key.verifying_key().to_bytes());

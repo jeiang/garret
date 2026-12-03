@@ -28,6 +28,7 @@ use tokio::{
 use tracing::Instrument as _;
 
 use crate::config::S3Config;
+use garret_common::wire;
 
 /// An S3 client bound to the cache's bucket. Cheap to clone — the inner
 /// client is already shared.
@@ -182,16 +183,17 @@ fn error_kind<E>(e: &SdkError<E>) -> &'static str {
 }
 
 /// The blob key for an object: flat `nar/<hash>.nar.zst`, derivable from the
-/// DB row and vice versa.
+/// DB row and vice versa. It is the narinfo's `URL:` too, so the bucket's
+/// layout mirrors the cache's.
 pub fn key_for(store_path_hash: &str) -> String {
-    format!("nar/{store_path_hash}.nar.zst")
+    wire::nar_url(store_path_hash)
 }
 
 /// The store-path hash a blob key encodes — the inverse of [`key_for`].
 /// `None` for anything outside the flat `nar/<hash>.nar.zst` layout.
 pub fn hash_for(key: &str) -> Option<&str> {
     key.strip_prefix("nar/")
-        .and_then(|k| k.strip_suffix(".nar.zst"))
+        .and_then(wire::nar_file_hash)
         .filter(|h| !h.is_empty())
 }
 
@@ -390,42 +392,22 @@ fn age(at: Option<&aws_sdk_s3::primitives::DateTime>) -> Duration {
         .unwrap_or(Duration::ZERO)
 }
 
-/// The client's request body stalled or broke mid-upload: a failure on the
-/// sender's side, not the server's. Handlers downcast to it to log such
-/// failures as warnings rather than server errors.
-#[derive(Debug)]
-pub struct ClientBodyError(pub String);
-
-impl std::fmt::Display for ClientBodyError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for ClientBodyError {}
-
-/// The body is larger than the caller allows for its claimed size: a client
-/// error that retrying cannot fix, unlike [`ClientBodyError`].
-#[derive(Debug)]
-pub struct BodyOverLimit(pub String);
-
-impl std::fmt::Display for BodyOverLimit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for BodyOverLimit {}
-
-/// An S3 request on the upload path failed. Attached as context over the
-/// SDK error, whose type is generic and cannot itself be downcast.
-#[derive(Debug)]
-pub struct S3Failure(pub String);
-
-impl std::fmt::Display for S3Failure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
+/// Why an upload failed, attached to its error so the handler can answer and
+/// count it by cause: as the error itself, or as context over an SDK error,
+/// whose type is generic and cannot be downcast.
+#[derive(Debug, thiserror::Error)]
+pub enum UploadError {
+    /// The client's request body stalled or broke mid-upload: a failure on
+    /// the sender's side, not the server's, logged as a warning.
+    #[error("{0}")]
+    ClientBody(String),
+    /// The body is larger than the caller allows for its claimed size: a
+    /// client error that retrying cannot fix.
+    #[error("{0}")]
+    OverLimit(String),
+    /// An S3 request on the upload path failed.
+    #[error("{0}")]
+    S3(String),
 }
 
 /// Where an upload body stood when it went quiet, for the stall error.
@@ -439,7 +421,7 @@ pub struct Stall {
     pub phase: &'static str,
 }
 
-/// The body's next chunk, or a [`ClientBodyError`] once it has sent nothing
+/// The body's next chunk, or an [`UploadError::ClientBody`] once it has sent nothing
 /// for `idle`.
 pub async fn next_chunk<S: Stream + Unpin>(
     body: &mut S,
@@ -447,7 +429,7 @@ pub async fn next_chunk<S: Stream + Unpin>(
     at: Stall,
 ) -> Result<Option<S::Item>> {
     tokio::time::timeout(idle, body.next()).await.map_err(|_| {
-        anyhow::Error::new(ClientBodyError(format!(
+        anyhow::Error::new(UploadError::ClientBody(format!(
             "upload body stalled: nothing received for {}s after {} bytes in {}s ({})",
             idle.as_secs(),
             at.received,
@@ -586,7 +568,9 @@ where
         match next_chunk(&mut self.body, self.idle, at).await? {
             None => Ok(None),
             Some(chunk) => chunk.map(Some).map_err(|e| {
-                anyhow::Error::new(ClientBodyError(format!("reading request body: {e}")))
+                anyhow::Error::new(UploadError::ClientBody(format!(
+                    "reading request body: {e}"
+                )))
             }),
         }
     }
@@ -722,7 +706,7 @@ impl Storage {
         timed("put", put.send())
             .await
             .inspect_err(|_| metrics::counter!("garret_s3_put_failures_total").increment(1))
-            .with_context(|| S3Failure(format!("uploading {key}")))?;
+            .with_context(|| UploadError::S3(format!("uploading {key}")))?;
         metrics::counter!("garret_s3_puts_total").increment(1);
         metrics::counter!("garret_s3_bytes_uploaded_total").increment(bytes);
         Ok(())
@@ -796,7 +780,7 @@ impl Storage {
             && reserve < limits.part_size
             && reader.has_more("first_part").await?
         {
-            return Err(anyhow::Error::new(BodyOverLimit(format!(
+            return Err(anyhow::Error::new(UploadError::OverLimit(format!(
                 "upload body exceeds the {reserve}-byte limit for its size"
             ))));
         }
@@ -815,9 +799,9 @@ impl Storage {
                 .send(),
         )
         .await
-        .with_context(|| S3Failure(format!("starting multipart upload for {key}")))?
+        .with_context(|| UploadError::S3(format!("starting multipart upload for {key}")))?
         .upload_id
-        .context(S3Failure("S3 returned no upload id".into()))?;
+        .context(UploadError::S3("S3 returned no upload id".into()))?;
         metrics::counter!("garret_s3_multipart_started_total").increment(1);
 
         // Any failure past this point must abort, or the parts linger and bill.
@@ -921,7 +905,7 @@ impl Storage {
                 .send(),
         )
         .await
-        .with_context(|| S3Failure(format!("completing multipart upload for {key}")))?;
+        .with_context(|| UploadError::S3(format!("completing multipart upload for {key}")))?;
         metrics::counter!("garret_s3_multipart_completed_total").increment(1);
         Ok(())
     }
@@ -979,9 +963,9 @@ impl Storage {
             } else {
                 part.disable_payload_signing()
             };
-            let output = timed("upload_part", part.send())
-                .await
-                .with_context(|| S3Failure(format!("uploading part {part_number} of {key}")))?;
+            let output = timed("upload_part", part.send()).await.with_context(|| {
+                UploadError::S3(format!("uploading part {part_number} of {key}"))
+            })?;
             drop(permit);
 
             metrics::counter!("garret_s3_parts_total").increment(1);
@@ -1789,7 +1773,10 @@ mod tests {
             .put_streaming(&key_for("probe"), body, &limits, 100)
             .await
             .unwrap_err();
-        assert!(err.is::<ClientBodyError>(), "{err:#}");
+        assert!(
+            matches!(err.downcast_ref(), Some(UploadError::ClientBody(_))),
+            "{err:#}"
+        );
         let msg = err.to_string();
         assert!(msg.contains("after 100 bytes"), "{msg}");
         assert!(msg.contains("(first_part)"), "{msg}");

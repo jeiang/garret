@@ -11,9 +11,10 @@ use std::{
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
-/// What a claim on a store path is for. One claim per path at a time.
+/// What a claim on a store path is for. One claim per path at a time, so
+/// it is also what [`InFlight::claim_delete`] reports holding a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub enum Kind {
     /// An upload is streaming the blob; its row lands once the blob does.
     Upload,
     /// GC, `garret-admin delete` or prune is removing the object: held from
@@ -34,21 +35,11 @@ pub enum Refused {
     Quiescing,
 }
 
-/// Why [`InFlight::claim_delete`] turned a delete claim away: only another
-/// claim on the path can, never the quiesce gate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Busy {
-    /// The path is already claimed by an upload.
-    Uploading,
-    /// The path is already claimed by a delete.
-    Deleting,
-}
-
-impl From<Busy> for Refused {
-    fn from(busy: Busy) -> Self {
-        match busy {
-            Busy::Uploading => Refused::Uploading,
-            Busy::Deleting => Refused::Deleting,
+impl From<Kind> for Refused {
+    fn from(held: Kind) -> Self {
+        match held {
+            Kind::Upload => Refused::Uploading,
+            Kind::Delete => Refused::Deleting,
         }
     }
 }
@@ -103,17 +94,14 @@ impl InFlight {
     }
 
     /// A delete claim: first claimer wins, and the quiesce gate does not
-    /// apply.
-    pub fn claim_delete(&self, hash: &str) -> Result<Claim, Busy> {
+    /// apply; `Err` is the claim already holding the path.
+    pub fn claim_delete(&self, hash: &str) -> Result<Claim, Kind> {
         self.take(&mut self.0.state.lock(), hash, Kind::Delete)
     }
 
-    fn take(&self, state: &mut State, hash: &str, kind: Kind) -> Result<Claim, Busy> {
+    fn take(&self, state: &mut State, hash: &str, kind: Kind) -> Result<Claim, Kind> {
         match state.claims.entry(hash.to_owned()) {
-            Entry::Occupied(held) => Err(match held.get() {
-                Kind::Upload => Busy::Uploading,
-                Kind::Delete => Busy::Deleting,
-            }),
+            Entry::Occupied(held) => Err(*held.get()),
             Entry::Vacant(slot) => {
                 slot.insert(kind);
                 if kind == Kind::Upload {
@@ -227,7 +215,7 @@ mod tests {
 
         drop(deleting);
         let _uploading = set.claim("abc").unwrap();
-        assert_eq!(set.claim_delete("abc").err(), Some(Busy::Uploading));
+        assert_eq!(set.claim_delete("abc").err(), Some(Kind::Upload));
         assert_eq!(set.uploads(), 1);
     }
 
