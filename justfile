@@ -26,12 +26,12 @@ bench pusher="http://127.0.0.1:8080" puller="http://127.0.0.1:8081":
 	cargo run --release -p garret-bench -- all --endpoint {{pusher}} --puller-endpoint {{puller}} --json bench-results.json
 
 # Self-provisioned benchmark: throwaway versitygw + services, all scenarios,
-# pusher RSS sampled against the spec's 2x in-flight-cap budget
+# pusher RSS sampled against a 2x in-flight-cap budget
 bench-local:
 	nix develop --command scripts/bench-local.sh
 
-# Stepped-concurrency pull sweep (ticket 28): c=20/100/300, keep-alive on
-# and off, reported-only — the curve that would reopen ticket 26
+# Stepped-concurrency pull sweep: c=20/100/300, keep-alive on
+# and off, reported only
 bench-pull-sweep:
 	nix develop --command scripts/bench-pull-sweep.sh
 

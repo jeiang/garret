@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Compare a garret-bench results file against the checked-in baseline
-(spec 09). Reports deltas for every numeric metric; judgement stays with the
+"""Compare a garret-bench results file against the checked-in baseline.
+Reports deltas for every numeric metric; judgement stays with the
 human — the only hard failures are failed requests in the new run, an
 environment mismatch, because a laptop number diffed against a sandbox
 number is noise dressed up as a regression, and a corpus- or harness-version

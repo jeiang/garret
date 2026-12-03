@@ -1,4 +1,4 @@
-//! The Pusher's public discovery document (spec 06-client): everything
+//! The Pusher's public discovery document: everything
 //! `garret login` needs to write a whole client config from one URL.
 //!
 //! There is no `pusher_endpoint` field — the client dialled the Pusher to ask,

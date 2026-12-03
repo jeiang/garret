@@ -1,4 +1,4 @@
-//! Store watcher: pushes store paths as they become valid (spec 06-client).
+//! Store watcher: pushes store paths as they become valid.
 //!
 //! Source of truth is a persisted cursor over `ValidPaths.id` in the Nix
 //! database. That column is AUTOINCREMENT — monotonic, never reused — so the
@@ -43,7 +43,7 @@ pub struct Watcher {
     socket_path: PathBuf,
 }
 
-/// Why a newly-valid path might not be worth pushing (spec 06).
+/// Why a newly-valid path might not be worth pushing.
 #[derive(Debug, Default, Clone)]
 struct Filters {
     /// Signed by one of these upstreams already — someone else serves it.
@@ -69,7 +69,7 @@ struct ValidPath {
 impl Filters {
     /// `.drv` files are build recipes nix fetches from its own sources, and a
     /// path already signed upstream is already served by someone else. Keeps
-    /// `-source` and fixed-output paths (spec 06).
+    /// `-source` and fixed-output paths.
     fn should_skip(&self, path: &ValidPath) -> Option<&'static str> {
         if path.path.ends_with(".drv") {
             return Some("drv");
@@ -298,10 +298,9 @@ fn bind_wake_socket(path: &std::path::Path) -> Result<UnixDatagram> {
         .with_context(|| format!("unlinking stale socket {path:?}"))?;
     let socket =
         UnixDatagram::bind(path).with_context(|| format!("binding wake socket {path:?}"))?;
-    // ponytail: 0666 on purpose — the socket carries no authority. A datagram
-    // only makes the watcher poll its own cursor early, which the poll timer
-    // does anyway, and single-user installs run the hook as the building user.
-    // Tighten this the day a real command protocol lands here.
+    // 0666: the socket carries no authority. A datagram only makes the watcher
+    // poll its own cursor early, which the poll timer does anyway, and
+    // single-user installs run the hook as the building user.
     std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o666))
         .with_context(|| format!("setting permissions on {path:?}"))?;
     Ok(socket)
@@ -359,8 +358,7 @@ impl Watcher {
     /// Runs until SIGTERM or SIGINT. The cursor always advances: one poison
     /// path must never wedge the pipeline, so a failed push goes on the failed
     /// list and the watcher moves on, retrying it on idle polls up to
-    /// `max_attempts` times, then loudly giving up until a restart or a drain
-    /// (spec 06).
+    /// `max_attempts` times, then loudly giving up until a restart or a drain.
     ///
     /// A signal starts no new upload but lets those in flight finish, then
     /// exits without moving the cursor past the batch it interrupted, so the
@@ -544,7 +542,7 @@ async fn stop_signal() {
 /// their own newly-valid paths), but a present one must still be named,
 /// because naming it is what refreshes its `pushed_at`: until this batch
 /// lands nothing in the cache refers to it, and without the refresh GC could
-/// see it as an unreferenced old root (spec 05 `PUSH_GRACE`). Anything deeper
+/// see it as an unreferenced old root (`PUSH_GRACE`). Anything deeper
 /// is kept by its referrer's `object_refs` edges, so closure-wide
 /// Negotiations bought nothing but load.
 async fn push_described(

@@ -1,5 +1,5 @@
-# NixOS VM test for the service modules (spec 10-packaging). `cache` runs the
-# Pusher and the Puller as separate users sharing the database (ADR-0009),
+# NixOS VM test for the service modules. `cache` runs the
+# Pusher and the Puller as separate users sharing the database,
 # over a local versitygw; `builder` runs the store watcher. A path goes all the
 # way round, under every unit's systemd sandbox: the watcher pushes it through
 # the nix daemon, the Pusher stores it, the Puller serves it back.

@@ -1,5 +1,4 @@
-//! Pushing closures: one negotiation round-trip, then parallel streamed PUTs
-//! (spec 01-push-protocol, 06-client).
+//! Pushing closures: one negotiation round-trip, then parallel streamed PUTs.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -285,7 +284,7 @@ fn nar_bytes(paths: &[PathInfo]) -> u64 {
 }
 
 /// How one path ended up. The status strings are the NDJSON `path` event
-/// contract (spec 06).
+/// contract.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Outcome {
     Pushed,
@@ -393,7 +392,7 @@ pub struct PathInfo {
     #[serde(rename = "narSize")]
     pub nar_size: i64,
     /// Direct references as full store paths — the preamble needs names, not
-    /// hashes, or the server cannot produce a valid narinfo (spec 01).
+    /// hashes, or the server cannot produce a valid narinfo.
     #[serde(default)]
     pub references: Vec<String>,
     /// Deriver store path, when nix knows it.
@@ -426,7 +425,7 @@ pub(crate) fn signed_by<'a>(
 /// Splits a closure into (ours, upstream). A path signed by an upstream key is
 /// already served elsewhere: pushing it would spend bandwidth and Quota on
 /// bytes Eviction would happily reclaim but the cache never needed to hold. It
-/// never enters the Negotiation, so the batch shrinks for free (spec 06).
+/// never enters the Negotiation, so the batch shrinks for free.
 fn partition_upstream(
     closure: Vec<PathInfo>,
     upstream_keys: &[String],
@@ -578,7 +577,7 @@ impl Pusher {
         })
     }
 
-    /// The one pre-upload round-trip (spec 01): the subset of `closure` the
+    /// The one pre-upload round-trip: the subset of `closure` the
     /// cache does not hold.
     pub async fn missing(&self, closure: &[PathInfo]) -> Result<Vec<PathInfo>> {
         let hashes: Vec<&str> = closure
@@ -971,13 +970,13 @@ const WAIT_DEADLINE: Duration = Duration::from_secs(15 * 60);
 /// The longest pause between asking whether another pusher's upload is done.
 const IN_PROGRESS_MAX_POLL: Duration = Duration::from_secs(30);
 
-/// One path's retry schedule (spec 01). A 429 is the server's queue and an
+/// One path's retry schedule. A 429 is the server's queue and an
 /// `in-progress` ack another pusher's upload, not faults: both are waited out
 /// for as long as [`WAIT_DEADLINE`] allows and never spend the error budget —
 /// 429s for `Retry-After`, `in-progress` in waits doubling from 1 s to
 /// [`IN_PROGRESS_MAX_POLL`]. Other retryable failures get `max_retries`
 /// doubling waits from 250 ms; either wait resets that budget, so it counts
-/// consecutive faults — early replies lost to the connection race (spec 01)
+/// consecutive faults — early replies lost to the connection race
 /// must not add up over a quarter hour of waiting. Every wait is jittered so a
 /// fleet of pushers doesn't retry in lockstep.
 struct Backoff {
@@ -1051,7 +1050,7 @@ fn zstd_workers(nar_size: i64) -> u32 {
 /// A dump that dies part-way (the path GC'd locally since `nix path-info`, a
 /// daemon error) still closes its stdout, so the encoder would seal a valid
 /// zstd frame around a truncated NAR. The server rejects that as a NarHash
-/// mismatch (spec 01), but with a `400` that hides the cause. An error as the
+/// mismatch, but with a `400` that hides the cause. An error as the
 /// stream's last item instead aborts the request before the body ends, so the
 /// push fails with the dump's own error.
 fn compressed_nar(
@@ -1101,7 +1100,7 @@ fn compressed_nar(
 }
 
 /// How long the server asked us to wait: a 429 shed, or a 503 that carries
-/// `Retry-After` (a path being deleted, spec 01). A 503 without one is an
+/// `Retry-After` (a path being deleted). A 503 without one is an
 /// ordinary server error.
 fn retry_after(status: StatusCode, response: &reqwest::Response) -> Option<Duration> {
     let header = response
@@ -1127,7 +1126,7 @@ fn shed_for(retry_after: Option<&str>) -> Duration {
 }
 
 /// 5xx and dropped, timed-out or stalled connections are retryable; 4xx are
-/// the client's fault (spec 01). 429, and a 503 with `Retry-After`, never
+/// the client's fault. 429, and a 503 with `Retry-After`, never
 /// reach here: they are a [`Shed`].
 fn is_retryable(error: &anyhow::Error) -> bool {
     error
@@ -1140,7 +1139,7 @@ fn is_retryable(error: &anyhow::Error) -> bool {
 }
 
 /// The server answers `exists`, `in-progress` and 429 sheds *before* reading
-/// the body (spec 01), and hyper then closes the connection with request bytes
+/// the body, and hyper then closes the connection with request bytes
 /// still unread — which the kernel turns into an RST. A client mid-way through
 /// writing the body races that RST: sometimes it reads the response first,
 /// sometimes the write dies with a broken pipe and the response is lost. That

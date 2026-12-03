@@ -1,5 +1,5 @@
 //! Narinfo rendering and ed25519 signing. Signatures are computed on write
-//! (spec 02-database: `sigs` is stored); the Puller does no crypto.
+//! and stored in `sigs`; the Puller does no crypto.
 
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
@@ -116,7 +116,7 @@ fn fingerprint(obj: &Object, store_dir: &str) -> String {
     )
 }
 
-/// Signs with every configured key (multi-key overlap rotation, spec 10-packaging).
+/// Signs with every configured key (multi-key overlap rotation).
 pub fn sign(obj: &Object, store_dir: &str, keys: &[SigningKeyFile]) -> Result<Vec<String>> {
     if keys.is_empty() {
         bail!("no signing keys configured");

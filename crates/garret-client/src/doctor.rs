@@ -1,5 +1,5 @@
-//! `garret doctor` — one-command diagnosis of the client→cache pipeline
-//! (spec 06-client). Every check is one of the curls an operator would
+//! `garret doctor` — one-command diagnosis of the client→cache pipeline.
+//! Every check is one of the curls an operator would
 //! eventually try by hand; the value is running them all, in layer order,
 //! and naming the broken layer instead of letting a push fail three layers
 //! deeper with a message about the wrong one.

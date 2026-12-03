@@ -1,11 +1,11 @@
 //! TOML config, one file per service. Secrets are paths or env, never inline
-//! in the nix store (spec 10-packaging).
+//! in the nix store.
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 /// The `[s3]` section: where blobs live (MEGA S4 in production, versitygw
-/// locally, spec 03-storage).
+/// locally).
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct S3Config {
@@ -23,7 +23,7 @@ pub struct S3Config {
     pub access_key_id: Option<String>,
     /// See [`S3Config::access_key_id`] — set both or neither.
     pub secret_access_key: Option<String>,
-    /// Overall deadline for one S3 call, SDK retries included (ticket 27).
+    /// Overall deadline for one S3 call, SDK retries included.
     /// Without it a stalled upstream holds an upload permit and its
     /// in-flight bytes forever. Raise on slow uplinks or with larger parts.
     #[serde(default = "s3_operation_timeout")]
@@ -37,7 +37,7 @@ pub struct S3Config {
     /// SigV4-sign upload bodies (a SHA-256 pass over every stored byte).
     /// Off unless set: uploads send `UNSIGNED-PAYLOAD` with a CRC32 checksum
     /// S3 verifies, and the blob's own SHA-256 is the FileHash nix checks
-    /// on download (spec 03). Turn on for a store that refuses unsigned
+    /// on download. Turn on for a store that refuses unsigned
     /// payloads.
     #[serde(default)]
     pub sign_payload: bool,
@@ -84,7 +84,7 @@ fn pusher_listen() -> String {
 }
 
 /// One trusted OIDC issuer. Pocket ID and GitHub Actions differ only in the
-/// authorization fields they populate (spec 04-auth).
+/// authorization fields they populate.
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct IssuerConfig {
@@ -139,7 +139,7 @@ pub(crate) const GITHUB_ISSUER: &str = "https://token.actions.githubusercontent.
 
 impl IssuerConfig {
     /// Rejects an issuer that could never verify a token or that would trust
-    /// too much (spec 04), naming the issuer.
+    /// too much, naming the issuer.
     pub fn validate(&self) -> Result<()> {
         let issuer = &self.issuer;
         if self.audience.is_empty() {
@@ -186,7 +186,7 @@ pub const MIN_PART_SIZE: usize = 5 * 1024 * 1024;
 /// S3's largest accepted part size; `limits.part_size` must be at most this.
 pub const MAX_PART_SIZE: usize = 5 * 1024 * 1024 * 1024;
 
-/// Backpressure caps (spec 01-push-protocol). Server memory is bounded by
+/// Backpressure caps. Server memory is bounded by
 /// these, not by how many clients show up.
 #[derive(Debug, Deserialize, Clone)]
 #[serde(default, deny_unknown_fields)]
@@ -201,7 +201,7 @@ pub struct Limits {
     /// Concurrent part uploads per NAR.
     pub max_parts_in_flight: usize,
     /// Seconds an upload body may send nothing before the upload is
-    /// abandoned (spec 01). A stalled body holds an upload slot, its
+    /// abandoned. A stalled body holds an upload slot, its
     /// in-flight claim and, mid-NAR, a part slot, so without a bound a few
     /// quiet senders starve every other push. Idle, not total: a slow
     /// sender that keeps moving is fine. Raising it holds upload slots longer.
@@ -228,7 +228,7 @@ fn puller_metrics_listen() -> String {
     "127.0.0.1:9092".into()
 }
 
-/// Quota and eviction policy (spec 05-gc).
+/// Quota and eviction policy.
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct GcConfig {
@@ -277,8 +277,8 @@ fn orphan_grace() -> u64 {
     24 * 60 * 60
 }
 
-/// The `[telemetry]` section: OpenTelemetry span export over OTLP/HTTP
-/// (spec 08). Off unless `enabled`, and then the only thing it costs is a
+/// The `[telemetry]` section: OpenTelemetry span export over OTLP/HTTP.
+/// Off unless `enabled`, and then the only thing it costs is a
 /// batch exporter task and one span per request or operation — no metrics,
 /// no logs, and nothing at all when the section is absent or disabled.
 #[derive(Debug, Deserialize, Clone)]
@@ -352,13 +352,13 @@ pub struct PusherConfig {
     #[serde(default = "store_dir")]
     pub store_dir: String,
     /// Nix secret-key files; every object is signed with all of them
-    /// (multi-key overlap rotation, spec 10-packaging).
+    /// (multi-key overlap rotation).
     pub signing_key_files: Vec<String>,
     /// Advertised by `/api/v1/discovery` so `garret login` can write a whole
     /// client config from one URL. Absent means discovery omits it and the
     /// client keeps its existing "set `puller_endpoint`" error.
     pub puller_endpoint: Option<String>,
-    /// At least one is required; there is no auth-disable flag (spec 04).
+    /// At least one is required; there is no auth-disable flag.
     pub oidc: Vec<IssuerConfig>,
     /// Backpressure caps; every field has a default.
     #[serde(default)]
@@ -368,10 +368,10 @@ pub struct PusherConfig {
     /// Unix socket for garret-admin, mode 0600 under the Pusher's user. Absent
     /// means no admin surface.
     pub admin_socket: Option<String>,
-    /// Internal metrics listener (spec 08).
+    /// Internal metrics listener.
     #[serde(default = "pusher_metrics_listen")]
     pub metrics_listen: String,
-    /// OpenTelemetry span export (spec 08). Absent means no tracing export.
+    /// OpenTelemetry span export. Absent means no tracing export.
     #[serde(default)]
     pub telemetry: Option<TelemetryConfig>,
 }
@@ -438,9 +438,7 @@ impl ServiceConfig for PusherConfig {
             }
         }
         if self.oidc.is_empty() {
-            bail!(
-                "oidc: at least one issuer is required; garret has no auth-disable mode (spec 04)"
-            );
+            bail!("oidc: at least one issuer is required; garret has no auth-disable mode");
         }
         for issuer in &self.oidc {
             issuer.validate().context("oidc")?;
@@ -473,7 +471,7 @@ pub struct PullerConfig {
     pub listen: String,
     /// SQLite path — the same file the Pusher writes.
     pub db_path: String,
-    /// Blob storage, used only to presign GETs (ADR-0005).
+    /// Blob storage, used only to presign GETs.
     pub s3: S3Config,
     /// Store prefix; advertised in `nix-cache-info`.
     #[serde(default = "store_dir")]
@@ -481,10 +479,10 @@ pub struct PullerConfig {
     /// Lifetime of presigned NAR URLs.
     #[serde(default = "presign_ttl")]
     pub presign_ttl_secs: u64,
-    /// Internal metrics listener (spec 08).
+    /// Internal metrics listener.
     #[serde(default = "puller_metrics_listen")]
     pub metrics_listen: String,
-    /// Browse routes require Pocket ID; narinfo/NAR stay anonymous (spec 04).
+    /// Browse routes require Pocket ID; narinfo/NAR stay anonymous.
     /// Absent means the browse API is not served at all.
     pub browse_oidc: Option<IssuerConfig>,
     /// Skip a last-accessed write if the stored value is newer than this.
@@ -495,15 +493,15 @@ pub struct PullerConfig {
     #[serde(default = "db_wait_timeout")]
     pub db_wait_timeout_secs: u64,
     /// Budget for a pull-path database read before the request degrades to a
-    /// miss (ticket 25). Measured p99 is ~1.6 ms, so a trip means something
+    /// miss. Measured p99 is ~1.6 ms, so a trip means something
     /// is genuinely wrong.
     #[serde(default = "db_read_budget")]
     pub db_read_budget_ms: u64,
     /// Budget for presigning a NAR redirect before the request degrades to a
-    /// miss (ticket 25). Measured p99 is ~2.4 ms.
+    /// miss. Measured p99 is ~2.4 ms.
     #[serde(default = "presign_budget")]
     pub presign_budget_ms: u64,
-    /// OpenTelemetry span export (spec 08). Absent means no tracing export.
+    /// OpenTelemetry span export. Absent means no tracing export.
     #[serde(default)]
     pub telemetry: Option<TelemetryConfig>,
 }
@@ -586,9 +584,9 @@ pub trait ServiceConfig: serde::de::DeserializeOwned {
     fn validate(&self) -> Result<()>;
     /// Public listen address.
     fn listen(&self) -> &str;
-    /// Internal metrics listen address (spec 08).
+    /// Internal metrics listen address.
     fn metrics_listen(&self) -> &str;
-    /// Span export settings (spec 08); `None` means none configured.
+    /// Span export settings; `None` means none configured.
     fn telemetry(&self) -> Option<&TelemetryConfig>;
 }
 
@@ -704,7 +702,7 @@ mod validate_tests {
         c.validate().unwrap();
     }
 
-    /// Issuer mistakes fail at startup, not at the first token (spec 04).
+    /// Issuer mistakes fail at startup, not at the first token.
     #[test]
     fn issuers_are_validated_at_load() {
         rejects(|c| c.oidc.clear(), "no auth-disable mode");

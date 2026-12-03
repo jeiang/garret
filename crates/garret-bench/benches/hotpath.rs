@@ -1,5 +1,5 @@
-//! Micro-benchmarks for the per-byte costs on the push hot path
-//! (spec 09-benchmarks): client-side zstd at the corpus's compressibility
+//! Micro-benchmarks for the per-byte costs on the push hot path:
+//! client-side zstd at the corpus's compressibility
 //! mix, plus stand-ins for the Pusher's SHA-256 over the stored stream, its
 //! NarHash check (zstd decode + SHA-256 of the NAR) and preamble framing.
 //! The stand-ins call the same `sha2`/`zstd` primitives, not the server's
@@ -72,7 +72,7 @@ fn hashing(c: &mut Criterion) {
     group.finish();
 }
 
-/// Stand-in for the Pusher's NarHash check (ADR-0010): `zstd` decode piped
+/// Stand-in for the Pusher's NarHash check: `zstd` decode piped
 /// into `sha2`, not `verify.rs`'s `VerifiedNar`. Throughput is per
 /// uncompressed byte, at the client's default level.
 fn verifying(c: &mut Criterion) {

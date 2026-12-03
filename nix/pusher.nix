@@ -1,4 +1,4 @@
-# NixOS module for the Pusher (spec 10-packaging).
+# NixOS module for the Pusher.
 self: { config, lib, pkgs, ... }:
 
 let
@@ -51,12 +51,11 @@ let
 
   configFile = common.configFile "garret-pusher.toml" settings cfg.extraSettings;
 
-  # The Puller runs as its own user in group `garret` (ADR-0009) and must
+  # The Puller runs as its own user in group `garret` and must
   # write the database: last-accessed bumps, and every WAL reader writes the
   # -shm file. SQLite gives -wal and -shm the database file's mode but creates
   # the database itself 0644, so it is created group-writable here, before
-  # SQLite ever opens it. The loop also repairs the 0644 files of a deployment
-  # that predates the split. It runs as `garret`, not root, and only the
+  # SQLite ever opens it, and the loop resets the modes on every start. It runs as `garret`, not root, and only the
   # Pusher can create files in the directory, so there is nothing planted
   # there for it to follow.
   dbPerms = pkgs.writeShellScript "garret-db-perms" ''
@@ -175,7 +174,7 @@ in
     orphanGraceSeconds = mkOption {
       type = types.nullOr types.ints.unsigned;
       default = null;
-      description = "How long an unreferenced Blob is kept before GC may delete it. Applies only when quotaBytes is set: GC, including the orphan sweep, runs only with a quota.";
+      description = "How long a Blob with no row, or an idle multipart upload, is kept before the orphan sweep deletes it. Applies only when quotaBytes is set: GC, including the orphan sweep, runs only with a quota.";
     };
 
     limits = {
@@ -265,16 +264,16 @@ in
         example = "weekly";
         description = ''
           systemd `OnCalendar` expression for a scheduled `garret-admin fsck`.
-          Null (the default) defines no unit and no timer. The run is a
-          read-only dry run: it reports drift, never repairs. Its findings
+          Null (the default) defines no unit and no timer. Without
+          `--repair` in `extraArgs` the run is a read-only dry run. Its findings
           reach the `garret_fsck_findings` gauge, and the unit fails (exit 1)
           when it finds dangling rows or size mismatches. Needs
           `adminSocketPath` and `quotaBytes` (fsck reads the orphan grace
           from the `[gc]` section and refuses without it).
 
           One run lists the whole bucket (one S3 `ListObjectsV2` request per
-          1000 blobs, no per-object requests) and reads every Object row into
-          memory, so size the schedule to the cache, not to the clock.
+          1000 blobs, no per-object requests) and pages through every Object row,
+          so size the schedule to the cache, not to the clock.
         '';
       };
       extraArgs = mkOption {
@@ -284,8 +283,8 @@ in
         description = ''
           Extra arguments for `garret-admin fsck`. `--verify-sizes` costs
           nothing more, because blob sizes come from the same listing. Do not
-          add `--repair`: repair needs a decision per run, see the restore
-          steps in the packaging spec.
+          add `--repair`: repair needs a decision per run; see the restore
+          steps in the operations guide.
         '';
       };
     };
