@@ -553,8 +553,9 @@ async fn push_described(
     if infos.is_empty() {
         return Vec::new();
     }
+    pusher.new_trace();
     let hashes = negotiation_hashes(&infos);
-    let missing = match pusher.negotiate(&hashes).await {
+    let missing = match pusher.negotiate(&hashes, true).await {
         Ok(missing) => missing,
         // Every failure keeps the paths on the failed list. A 403 is a policy
         // refusal no retry fixes until the policy changes, so it is said

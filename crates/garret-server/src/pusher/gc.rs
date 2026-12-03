@@ -413,7 +413,7 @@ mod tests {
         let mut conn = open_db();
         let d = "d".repeat(32);
         db::insert_object(&mut conn, &object(&d).sized(100), 0).unwrap();
-        let reported = db::missing(&mut conn, std::slice::from_ref(&d), unix_now()).unwrap();
+        let reported = db::missing(&mut conn, std::slice::from_ref(&d), Some(unix_now())).unwrap();
         assert!(reported.is_empty(), "d should be reported present");
         let gc = Gc::new(
             Arc::new(Mutex::new(conn)),

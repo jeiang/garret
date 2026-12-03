@@ -4,7 +4,12 @@
 use serde::{Deserialize, Serialize};
 
 /// Pusher: `POST` a JSON array of store-path hashes, get back the missing ones.
+/// Every held path's push grace is refreshed unless the query string carries
+/// [`NO_GRACE_REFRESH`].
 pub const MISSING_PATHS: &str = "/api/v1/missing-paths";
+/// The Negotiation query string for a caller that only asks: held paths keep
+/// their push grace as it was.
+pub const NO_GRACE_REFRESH: &str = "refresh_grace=false";
 /// Pusher: `PUT` one framed preamble plus zstd NAR; answers an [`UploadAck`].
 pub const NAR_UPLOAD: &str = "/api/v1/nar/{hash}";
 /// Pusher: the anonymous [`Discovery`] document.

@@ -24,7 +24,7 @@ use anyhow::{Context, Result};
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path, Request, State},
+    extract::{Path, Query, Request, State},
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -397,6 +397,19 @@ async fn require_oidc(
     }
 }
 
+/// The Negotiation's query string.
+#[derive(serde::Deserialize)]
+struct NegotiationQuery {
+    /// Whether held paths have their push grace refreshed; `false` for a
+    /// caller that only asks.
+    #[serde(default = "refresh_grace")]
+    refresh_grace: bool,
+}
+
+fn refresh_grace() -> bool {
+    true
+}
+
 #[tracing::instrument(
     name = "negotiation", level = "debug",
     skip_all,
@@ -405,11 +418,13 @@ async fn require_oidc(
 async fn missing_paths(
     State(state): State<Arc<AppState>>,
     axum::Extension(subject): axum::Extension<Subject>,
+    Query(query): Query<NegotiationQuery>,
     Json(hashes): Json<Vec<String>>,
 ) -> Result<Json<Vec<String>>, Error> {
     let batch = hashes.len();
+    let refresh_at = query.refresh_grace.then(unix_now);
     let missing = db_run(&state.conn, move |conn| {
-        db::missing(conn, &hashes, unix_now())
+        db::missing(conn, &hashes, refresh_at)
     })
     .await?;
     tracing::Span::current().record("missing", missing.len());
@@ -795,6 +810,25 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// A Negotiation refreshes the push grace unless it opts out: callers that
+    /// predate the opt-out, the watcher among them, rely on the refresh to
+    /// keep GC off the paths they were told are present.
+    #[test]
+    fn negotiation_refreshes_the_grace_unless_asked_not_to() {
+        let parse = |uri: &str| {
+            Query::<NegotiationQuery>::try_from_uri(&uri.parse().unwrap())
+                .unwrap()
+                .0
+                .refresh_grace
+        };
+        assert!(parse(wire::MISSING_PATHS));
+        assert!(!parse(&format!(
+            "{}?{}",
+            wire::MISSING_PATHS,
+            wire::NO_GRACE_REFRESH
+        )));
     }
 
     const H: &str = "0123456789abcdfghijklmnpqrsvwxyz";

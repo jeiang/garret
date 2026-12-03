@@ -303,10 +303,9 @@ pub struct TelemetryConfig {
     /// the bare `component` label (`pusher`, `puller`).
     #[serde(default)]
     pub service_name: Option<String>,
-    /// Fraction of new traces sampled, 0.0..=1.0. Children keep their
-    /// parent's sampling decision, so a trace is either whole or absent,
-    /// never half-recorded. Lower it on a busy cache to bound export
-    /// volume.
+    /// Fraction of traces sampled, 0.0..=1.0, decided by trace id: a trace is
+    /// either whole or absent, never half-recorded. Lower it on a busy cache
+    /// to bound export volume.
     #[serde(default = "sample_ratio")]
     pub sample_ratio: f64,
 }

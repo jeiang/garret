@@ -691,10 +691,11 @@ pub fn most_recently_accessed(conn: &Connection) -> Result<Option<String>> {
         .optional()?)
 }
 
-/// Negotiation: the subset of `hashes` the cache does not hold. Every hash it
-/// does hold has its `pushed_at` refreshed (debounced): the client will now
-/// rely on that path instead of uploading it, so to [`prunable`] it counts as
-/// pushed now.
+/// Negotiation: the subset of `hashes` the cache does not hold. With
+/// `refresh_at`, every hash it does hold has its `pushed_at` refreshed to it
+/// (debounced): the client will now rely on that path instead of uploading
+/// it, so to [`prunable`] and eviction it counts as pushed then. Without, the
+/// answer is a plain read, for callers that only ask (a dry run, `doctor`).
 ///
 /// Reads first and takes the write lock only when a bump is due, so the
 /// usual, debounced Negotiation stays read-only; the IMMEDIATE transaction
@@ -702,7 +703,11 @@ pub fn most_recently_accessed(conn: &Connection) -> Result<Option<String>> {
 /// fail at once under contention. Prune cannot interleave: both run on
 /// the Pusher's one writer connection, behind its mutex.
 #[tracing::instrument(name = "db.negotiate", level = "debug", skip_all, fields(batch = hashes.len()))]
-pub fn missing(conn: &mut Connection, hashes: &[String], now: i64) -> Result<Vec<String>> {
+pub fn missing(
+    conn: &mut Connection,
+    hashes: &[String],
+    refresh_at: Option<i64>,
+) -> Result<Vec<String>> {
     let _timer = QueryTimer::start("missing");
     let mut missing = Vec::new();
     let mut stale = Vec::new();
@@ -715,12 +720,14 @@ pub fn missing(conn: &mut Connection, hashes: &[String], now: i64) -> Result<Vec
                 .optional()?
             {
                 None => missing.push(hash.clone()),
-                Some(at) if at < now - PUSHED_AT_DEBOUNCE => stale.push(hash),
+                Some(at) if refresh_at.is_some_and(|now| at < now - PUSHED_AT_DEBOUNCE) => {
+                    stale.push(hash)
+                }
                 Some(_) => {}
             }
         }
     }
-    if !stale.is_empty() {
+    if let (Some(now), false) = (refresh_at, stale.is_empty()) {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let mut touch =
@@ -909,7 +916,7 @@ mod tests {
         assert_eq!(got.sigs, vec!["k:sig".to_string()]);
         assert!(exists(&conn, &a).unwrap());
         assert_eq!(
-            missing(&mut conn, &[a.clone(), "nope".into()], 100).unwrap(),
+            missing(&mut conn, &[a.clone(), "nope".into()], Some(100)).unwrap(),
             vec!["nope"]
         );
     }
@@ -1030,7 +1037,7 @@ mod tests {
         assert_eq!(evictable(&conn, 10, LATER).unwrap(), vec![(d.clone(), 5)]);
 
         assert!(
-            missing(&mut conn, std::slice::from_ref(&d), LATER)
+            missing(&mut conn, std::slice::from_ref(&d), Some(LATER))
                 .unwrap()
                 .is_empty()
         );
@@ -1177,7 +1184,7 @@ mod tests {
         insert_object(&mut conn, &object(&n).referencing(&[&dep(&s)]), 10 * DAY).unwrap();
         pin(&conn, "release", &p, None, 100).unwrap();
         let now = 10 * DAY + 1;
-        missing(&mut conn, std::slice::from_ref(&c), now).unwrap();
+        missing(&mut conn, std::slice::from_ref(&c), Some(now)).unwrap();
 
         assert!(
             prunable(&conn, now - 1, now).is_err(),

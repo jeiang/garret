@@ -68,7 +68,8 @@ closure the cache still serves, or a push is still relying on, remains complete.
 
 The day after a push or negotiation last used an object, during which neither
 eviction nor prune removes it: the client was told the object is present and
-uploads its referrers against that answer.
+uploads its referrers against that answer. A negotiation that only asks — a
+`--dry-run` or `garret doctor` — opts out and refreshes nothing.
 
 ## Prune
 

@@ -225,12 +225,15 @@ sample_ratio = 1.0                    # 0.0..=1.0, default 1.0
 Spans are exported over OTLP/HTTP (protobuf) to any collector. The section's
 presence is what enables export, so `[telemetry]` with no keys exports to the
 local default; without the section there is no exporter, no background task and
-no propagator. Sampling is
-`ParentBased(TraceIdRatioBased)`, so a trace is sampled or not as a whole and a
-caller's decision is never overridden halfway down.
+no propagator. Sampling is `TraceIdRatioBased`: the decision depends on the
+trace id alone, so a trace is sampled or not as a whole, and a caller's own
+sampled flag does not override `sample_ratio`.
 
 A request carrying W3C `traceparent`/`tracestate` headers joins the caller's
-trace, so a push or a pull can be followed from the client into the cache.
+trace. The `garret` client sends one on every request, with one trace per
+`push` run, per watcher batch and per `doctor` run, so a push shows up as one
+trace across its Negotiation and uploads. Nix sends none, so each narinfo or
+NAR request is a trace of its own.
 
 Only garret's own spans are exported. Spans from libraries — hyper, rustls,
 reqwest, h2 and the AWS SDK — are filtered out before they reach the exporter,

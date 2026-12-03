@@ -377,6 +377,9 @@ pub struct Pusher {
     /// How long an upload may go without progress before it is abandoned as
     /// [`Stalled`] and retried.
     pub(crate) upload_idle: Duration,
+    /// The W3C trace id every request carries, so a server exporting spans
+    /// groups one run's requests into one trace; see [`Pusher::new_trace`].
+    pub(crate) trace: std::sync::Mutex<u128>,
 }
 
 /// The subset of `nix path-info --json` garret needs. Shelling out to nix
@@ -463,7 +466,7 @@ async fn push_closure(
 ) -> Result<Summary> {
     let closure_len = closure.len();
     let (own, upstream) = partition_upstream(closure, upstream_keys);
-    let missing = pusher.missing(&own).await?;
+    let missing = pusher.missing(&own, !dry_run).await?;
 
     if dry_run {
         Report::dry_run(json, mp, closure_len, &upstream, &missing);
@@ -479,7 +482,7 @@ async fn push_closure(
     // Negotiation after a clean run catches it, and pushes it.
     let mut recheck = Ok(());
     if pushed_any && summary.failed == 0 {
-        match pusher.missing(&own).await {
+        match pusher.missing(&own, true).await {
             Ok(gone) if gone.is_empty() => {}
             Ok(gone) => {
                 report.rechecked(&gone);
@@ -574,27 +577,56 @@ impl Pusher {
             zstd_level: cfg.zstd_level,
             max_retries: cfg.max_retries,
             upload_idle: Duration::from_secs(cfg.upload_idle_secs.get()),
+            trace: std::sync::Mutex::new(fastrand::u128(1..)),
         })
+    }
+
+    /// Starts a new trace for the requests that follow: a long-running
+    /// caller (the watcher) calls it per batch, so no trace spans weeks.
+    pub fn new_trace(&self) {
+        *self.trace.lock().unwrap_or_else(|e| e.into_inner()) = fastrand::u128(1..);
+    }
+
+    /// A `traceparent` header in the current trace, with a fresh parent span
+    /// id per request. Sampled, so the server's own ratio decides: it samples
+    /// by trace id, the same way for every request of the trace.
+    fn traceparent(&self) -> String {
+        let trace = *self.trace.lock().unwrap_or_else(|e| e.into_inner());
+        format!("00-{trace:032x}-{:016x}-01", fastrand::u64(1..))
     }
 
     /// The one pre-upload round-trip: the subset of `closure` the
     /// cache does not hold.
-    pub async fn missing(&self, closure: &[PathInfo]) -> Result<Vec<PathInfo>> {
+    pub async fn missing(
+        &self,
+        closure: &[PathInfo],
+        refresh_grace: bool,
+    ) -> Result<Vec<PathInfo>> {
         let hashes: Vec<&str> = closure
             .iter()
             .map(|p| hash_of_store_path(&p.path))
             .collect();
-        Ok(retain_missing(closure, &self.negotiate(&hashes).await?))
+        Ok(retain_missing(
+            closure,
+            &self.negotiate(&hashes, refresh_grace).await?,
+        ))
     }
 
     /// One Negotiation over `hashes`: the subset the cache does not hold. An
     /// empty `hashes` asks nothing, and so only proves the Pusher accepts the
-    /// token.
-    pub async fn negotiate(&self, hashes: &[&str]) -> Result<HashSet<String>> {
+    /// token. `refresh_grace` is false for a caller that only asks and will
+    /// not upload against the answer, so held paths keep their push grace.
+    pub async fn negotiate(&self, hashes: &[&str], refresh_grace: bool) -> Result<HashSet<String>> {
+        let query = if refresh_grace {
+            String::new()
+        } else {
+            format!("?{}", wire::NO_GRACE_REFRESH)
+        };
         let send = |token: &str| {
             self.http
-                .post(format!("{}{}", self.endpoint, wire::MISSING_PATHS))
+                .post(format!("{}{}{query}", self.endpoint, wire::MISSING_PATHS))
                 .bearer_auth(token)
+                .header("traceparent", self.traceparent())
                 .json(&hashes)
                 // Small and quick when healthy; without a cap a stalled
                 // connection would hang the push or the watcher for good.
@@ -634,7 +666,7 @@ impl Pusher {
     /// they cannot be read.
     pub async fn authenticate(&self) -> Result<crate::auth::Claims> {
         self.tokens.get().await.context("no token")?;
-        self.negotiate(&[]).await?;
+        self.negotiate(&[], false).await?;
         // After the Negotiation, which may have replaced a rejected token.
         Ok(crate::auth::peek_claims(&self.tokens.get().await?).unwrap_or_default())
     }
@@ -690,13 +722,23 @@ impl Pusher {
                 // Not success yet: the other upload may still fail, and then
                 // nobody would have pushed it. Wait until the server answers
                 // `exists`, or lets this one through.
-                Ok(UploadAck::InProgress) => match backoff.in_progress() {
-                    Some(wait) => {
-                        tokio::time::sleep(wait).await;
-                        continue;
+                Ok(UploadAck::InProgress) => {
+                    let Some(wait) = backoff.in_progress() else {
+                        bail!("another pusher is still uploading this path");
+                    };
+                    tokio::time::sleep(wait).await;
+                    // Ask before uploading again: once the other upload has
+                    // landed, one Negotiation answers what a re-sent body
+                    // would, without dumping and compressing the NAR again.
+                    // A failed Negotiation leaves it to the upload.
+                    let hash = hash_of_store_path(&info.path);
+                    if let Ok(missing) = self.negotiate(&[hash], true).await
+                        && !missing.contains(hash)
+                    {
+                        return Ok(Outcome::Deduped);
                     }
-                    None => bail!("another pusher is still uploading this path"),
-                },
+                    continue;
+                }
                 Err(e) => e,
             };
             // The token expired or was revoked mid-run: replace it once and go
@@ -748,7 +790,8 @@ impl Pusher {
                 self.endpoint,
                 wire::with_hash(wire::NAR_UPLOAD, hash_of_store_path(&info.path))
             ))
-            .bearer_auth(token);
+            .bearer_auth(token)
+            .header("traceparent", self.traceparent());
         let response = send_watched(request, body, self.upload_idle)
             .await
             .context("uploading NAR")?;
@@ -1614,7 +1657,7 @@ mod tests {
         let (endpoint, requests) =
             crate::testing::answering(403, r#"{"error":"not authorized"}"#).await;
         let (pusher, mints) = crate::testing::pusher(endpoint);
-        let error = pusher.negotiate(&["h"]).await.unwrap_err();
+        let error = pusher.negotiate(&["h"], true).await.unwrap_err();
         let refused = error.downcast_ref::<Refused>().expect("typed Refused");
         assert!(refused.0.contains("not authorized"), "{}", refused.0);
         assert_eq!(requests.load(Ordering::SeqCst), 1);
@@ -1629,7 +1672,7 @@ mod tests {
         let (endpoint, requests) =
             crate::testing::answering(401, r#"{"error":"invalid token"}"#).await;
         let (pusher, mints) = crate::testing::pusher(endpoint);
-        let error = pusher.negotiate(&["h"]).await.unwrap_err();
+        let error = pusher.negotiate(&["h"], true).await.unwrap_err();
         assert!(!error.is::<Refused>());
         assert!(format!("{error:#}").contains("401"), "{error:#}");
         assert_eq!(requests.load(Ordering::SeqCst), 2);

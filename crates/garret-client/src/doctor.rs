@@ -264,7 +264,7 @@ async fn path_check(pusher: &Pusher, path: &str) -> Check {
         );
     };
 
-    let missing = match pusher.negotiate(&[hash]).await {
+    let missing = match pusher.negotiate(&[hash], false).await {
         Ok(missing) => missing,
         Err(e) => return Check::fail("path", format!("{e:#}")),
     };

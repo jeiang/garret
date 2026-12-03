@@ -71,12 +71,11 @@ impl Telemetry {
                     .with_service_name(config.service_name(service))
                     .build(),
             )
-            // ParentBased: a trace is sampled or not as a whole, so a caller's
-            // decision (and its `traceparent` flags) is never overridden
-            // halfway down.
-            .with_sampler(Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(
-                config.sample_ratio,
-            ))))
+            // By trace id alone: every span of a trace, in this process or a
+            // caller's, gets the same decision, and `sample_ratio` holds even
+            // when every caller (the garret client) marks its requests
+            // sampled.
+            .with_sampler(Sampler::TraceIdRatioBased(config.sample_ratio))
             .with_batch_exporter(exporter)
             .build();
         opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
