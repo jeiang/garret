@@ -48,8 +48,6 @@ just e2e         # end-to-end gate against a throwaway versitygw
 just docs        # build the documentation book
 just bench-local # self-provisioned benchmark, all scenarios + RSS check
 just microbench  # in-process criterion benches
-just kani        # Kani proofs
-just tla         # TLC model check of the push/GC protocol
 ```
 
 ## License

@@ -29,8 +29,6 @@ Run from the repository root, inside the Nix development shell.
 | `just docs` | Builds this book into `docs/book` |
 | `just bench-local` | Self-provisioned benchmark run |
 | `just microbench` | In-process criterion benchmarks |
-| `just kani` | Kani proofs |
-| `just tla` | TLC model check of the push and GC protocol |
 
 `just check` and `just test` both pass before work is called finished.
 
