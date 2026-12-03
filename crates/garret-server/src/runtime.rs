@@ -26,7 +26,7 @@ pub struct Started<C> {
     pub config: C,
     /// The public listener, bound but not yet serving.
     pub listener: TcpListener,
-    /// The span exporter, if `[telemetry]` enabled it. [`Telemetry::shutdown`]
+    /// The span exporter, if there is a `[telemetry]` section. [`Telemetry::shutdown`]
     /// it once serving ends, or the last batch is lost.
     pub telemetry: Telemetry,
 }

@@ -1,5 +1,7 @@
 //! Client config: TOML with env/flag overrides.
 
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
@@ -15,7 +17,7 @@ pub struct Config {
     pub oidc: Oidc,
     /// Concurrent uploads. Network-bound, so the default is not a core count.
     #[serde(default = "jobs")]
-    pub jobs: usize,
+    pub jobs: NonZeroUsize,
     /// zstd level for NAR compression (client-side, per the push protocol).
     #[serde(default = "zstd_level")]
     pub zstd_level: i32,
@@ -28,7 +30,7 @@ pub struct Config {
     /// the Pusher's `limits.body_idle_timeout_secs`, or the client gives up
     /// on an upload the server is still willing to wait for.
     #[serde(default = "upload_idle_secs")]
-    pub upload_idle_secs: u64,
+    pub upload_idle_secs: NonZeroU64,
     /// Puller base URL — `list` and `tree` query the browse API, not the Pusher.
     pub puller_endpoint: Option<String>,
     /// The cache's signing keys, public halves, as `garret use` writes them into
@@ -59,7 +61,7 @@ pub struct Watch {
     /// Where the Watcher Cursor persists across restarts.
     pub cursor_path: String,
     /// Seconds between database polls when the backlog is empty.
-    pub poll_interval_secs: u64,
+    pub poll_interval_secs: NonZeroU64,
     /// Per-daemon override of the top-level `upstream_keys`; unset means the
     /// watcher shares the client-wide list.
     pub upstream_keys: Option<Vec<String>>,
@@ -68,7 +70,7 @@ pub struct Watch {
     /// Push attempts per path in one watcher process, the first included,
     /// before it stops retrying and leaves the path on the failed list for a
     /// restart or a drain.
-    pub max_attempts: u32,
+    pub max_attempts: NonZeroU32,
     /// Where the wake socket listens; `garret enqueue` (the post-build-hook
     /// stub) pokes it so a fresh build is polled for immediately instead of
     /// after `poll_interval_secs`.
@@ -80,10 +82,10 @@ impl Default for Watch {
         Self {
             nix_db: "/nix/var/nix/db/db.sqlite".into(),
             cursor_path: "/var/lib/garret/watcher-cursor".into(),
-            poll_interval_secs: 30,
+            poll_interval_secs: NonZeroU64::new(30).unwrap(),
             upstream_keys: None,
             exclude_patterns: Vec::new(),
-            max_attempts: 5,
+            max_attempts: NonZeroU32::new(5).unwrap(),
             socket_path: DEFAULT_SOCKET_PATH.into(),
         }
     }
@@ -127,16 +129,16 @@ pub struct Oidc {
     pub resource: Option<String>,
 }
 
-fn jobs() -> usize {
-    8
+fn jobs() -> NonZeroUsize {
+    NonZeroUsize::new(8).unwrap()
 }
 
 fn zstd_level() -> i32 {
     3
 }
 
-fn upload_idle_secs() -> u64 {
-    5 * 60
+fn upload_idle_secs() -> NonZeroU64 {
+    NonZeroU64::new(5 * 60).unwrap()
 }
 
 fn max_retries() -> u32 {
@@ -175,7 +177,6 @@ pub fn load(explicit: Option<&str>) -> Result<Config> {
         );
     };
     let mut cfg: Config = toml::from_str(&text).context("parsing client config")?;
-    cfg.validate()?;
     if let Ok(endpoint) = std::env::var("GARRET_ENDPOINT") {
         cfg.endpoint = endpoint;
     }
@@ -202,25 +203,6 @@ fn trim_trailing_slashes(url: &mut String) {
 }
 
 impl Config {
-    /// Rejects zero values that would deadlock the uploader or spin the
-    /// watcher, naming the key.
-    fn validate(&self) -> Result<()> {
-        anyhow::ensure!(self.jobs >= 1, "jobs must be at least 1");
-        anyhow::ensure!(
-            self.upload_idle_secs >= 1,
-            "upload_idle_secs must be at least 1"
-        );
-        anyhow::ensure!(
-            self.watch.poll_interval_secs >= 1,
-            "watch.poll_interval_secs must be at least 1"
-        );
-        anyhow::ensure!(
-            self.watch.max_attempts >= 1,
-            "watch.max_attempts must be at least 1"
-        );
-        Ok(())
-    }
-
     /// How this machine authenticates, `GARRET_TOKEN` aside: that variable
     /// overrides the token but never changes what kind of config this is.
     pub fn credential_kind(&self, github: Option<GithubActions>) -> CredentialKind<'_> {
@@ -355,29 +337,6 @@ mod tests {
     use super::*;
     use crate::testing::discovery;
     use garret_common::wire::Discovery;
-
-    #[test]
-    fn validate_rejects_zero_values() {
-        let base = render("https://push.example", &discovery()).unwrap();
-        let ok: Config = toml::from_str(&base).unwrap();
-        ok.validate().unwrap();
-        for (edit, key) in [
-            ("jobs = 0\n", "jobs"),
-            ("upload_idle_secs = 0\n", "upload_idle_secs"),
-            ("[watch]\npoll_interval_secs = 0\n", "poll_interval_secs"),
-            ("[watch]\nmax_attempts = 0\n", "max_attempts"),
-        ] {
-            // Top-level keys must precede the first table.
-            let text = if edit.starts_with('[') {
-                format!("{base}\n{edit}")
-            } else {
-                format!("{edit}{base}")
-            };
-            let c: Config = toml::from_str(&text).unwrap();
-            let e = c.validate().unwrap_err();
-            assert!(format!("{e:#}").contains(key), "{e:#}");
-        }
-    }
 
     /// The template and the struct can drift; this is what stops them. It also
     /// catches `deny_unknown_fields` violations, which are otherwise only

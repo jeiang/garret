@@ -83,18 +83,19 @@ pub async fn main() -> Result<()> {
         auth,
         limits: UploadLimits::new(
             cfg.limits.part_size,
-            cfg.limits.max_parts_in_flight,
+            cfg.limits.max_parts_in_flight.get(),
             cfg.limits.max_in_flight_bytes,
-            Duration::from_secs(cfg.limits.body_idle_timeout_secs),
+            Duration::from_secs(cfg.limits.body_idle_timeout_secs.get()),
         ),
-        uploads: Arc::new(Semaphore::new(cfg.limits.max_concurrent_uploads)),
+        uploads: Arc::new(Semaphore::new(cfg.limits.max_concurrent_uploads.get())),
+        orphan_grace: Duration::from_secs(cfg.storage.orphan_grace_secs),
         in_flight,
         gc,
     });
 
     // Saturation must be visible before it hurts, so the caps are exported
     // alongside the gauges that approach them.
-    metrics::gauge!("garret_uploads_limit").set(cfg.limits.max_concurrent_uploads as f64);
+    metrics::gauge!("garret_uploads_limit").set(cfg.limits.max_concurrent_uploads.get() as f64);
     metrics::gauge!("garret_in_flight_bytes_limit").set(cfg.limits.max_in_flight_bytes as f64);
     metrics::gauge!("garret_part_slots_limit").set(state.limits.total_slots() as f64);
     // Moved by the upload budget from here on; exported before the first
@@ -110,6 +111,15 @@ pub async fn main() -> Result<()> {
         });
     }
 
+    tokio::spawn(
+        Arc::new(gc::Sweep::new(
+            state.conn.clone(),
+            state.storage.clone(),
+            state.in_flight.clone(),
+            state.orphan_grace,
+        ))
+        .run_forever(),
+    );
     match &state.gc {
         Some(gc) => {
             tokio::spawn(gc.clone().run_forever());

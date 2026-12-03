@@ -26,6 +26,9 @@ pub(crate) struct AppState {
     pub limits: UploadLimits,
     pub uploads: Arc<Semaphore>,
     pub in_flight: InFlight,
+    /// How old a rowless blob must be before the sweep and fsck treat it as
+    /// an orphan.
+    pub orphan_grace: std::time::Duration,
     /// `None` without a `[gc]` section.
     pub gc: Option<Arc<gc::Gc>>,
 }
@@ -112,6 +115,7 @@ pub(crate) mod testing {
             limits: UploadLimits::new(1024 * 1024, 4, 4 * 1024 * 1024, Duration::from_secs(60)),
             uploads: Arc::new(Semaphore::new(1)),
             in_flight: InFlight::new(),
+            orphan_grace: Duration::from_secs(86400),
             gc: None,
         })
     }

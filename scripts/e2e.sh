@@ -28,6 +28,8 @@ max_concurrent_uploads = 4
 # The GC stage below restarts the Pusher with a deliberately tiny quota.
 quota_bytes = 10737418240
 interval_secs = 1
+
+[storage]
 orphan_grace_secs = 0'
 build_binaries debug garret garret-pusher garret-puller garret-admin garret-bench
 start_services

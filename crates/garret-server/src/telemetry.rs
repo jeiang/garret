@@ -2,7 +2,7 @@
 //! already emit, bridged to OTel spans and posted to a collector over
 //! OTLP/HTTP.
 //!
-//! Nothing here runs unless `[telemetry] enabled = true`. With it off there is
+//! Nothing here runs without a `[telemetry]` section. Without one there is
 //! no exporter, no background task and no propagator, and the only cost is the
 //! spans themselves — one per request or operation, never per chunk or byte.
 
@@ -39,21 +39,20 @@ pub struct Telemetry {
 }
 
 impl Telemetry {
-    /// No exporter: the process behaves exactly as it does without the
-    /// `[telemetry]` section.
+    /// No exporter, as without a `[telemetry]` section.
     pub fn disabled() -> Self {
         Self { provider: None }
     }
 
-    /// Builds the OTLP exporter and tracer provider when `config` enables
-    /// them, and installs the W3C trace-context propagator so an incoming
+    /// Builds the OTLP exporter and tracer provider when there is a
+    /// `config`, and installs the W3C trace-context propagator so an incoming
     /// `traceparent` joins the caller's trace.
     ///
     /// A misconfigured endpoint fails startup, like every other config error;
     /// an unreachable collector does not — export failures are logged and the
     /// spans are dropped.
     pub fn start(config: Option<&TelemetryConfig>, service: &str) -> Result<Self> {
-        let Some(config) = config.filter(|config| config.enabled) else {
+        let Some(config) = config else {
             return Ok(Self::disabled());
         };
         // The exporter takes the endpoint as the full URL, not the base the
@@ -215,33 +214,18 @@ impl Extractor for HeaderCarrier<'_> {
 mod tests {
     use super::*;
 
-    /// Without `enabled = true` nothing is built: no exporter, no tracer.
-    #[test]
-    fn disabled_telemetry_builds_nothing() {
-        let absent = Telemetry::start(None, "pusher").unwrap();
-        assert!(!absent.enabled());
-        assert!(absent.tracer("pusher").is_none());
-
-        let off: TelemetryConfig = toml::from_str("enabled = false").unwrap();
-        let off = Telemetry::start(Some(&off), "pusher").unwrap();
-        assert!(!off.enabled());
-        off.shutdown();
-    }
-
-    /// Enabling it builds a tracer named after the service, and an endpoint
+    /// A section builds a tracer named after the service, and an endpoint
     /// that cannot be parsed fails startup rather than exporting nowhere
     /// silently.
     #[test]
-    fn enabled_telemetry_builds_a_tracer() {
-        let on: TelemetryConfig =
-            toml::from_str("enabled = true\nendpoint = \"http://127.0.0.1:4318\"").unwrap();
+    fn a_section_builds_a_tracer() {
+        let on: TelemetryConfig = toml::from_str("endpoint = \"http://127.0.0.1:4318\"").unwrap();
         let telemetry = Telemetry::start(Some(&on), "puller").unwrap();
         assert!(telemetry.enabled());
         assert!(telemetry.tracer("puller").is_some());
         telemetry.shutdown();
 
-        let bad: TelemetryConfig =
-            toml::from_str("enabled = true\nendpoint = \"not a url\"").unwrap();
+        let bad: TelemetryConfig = toml::from_str("endpoint = \"not a url\"").unwrap();
         assert!(Telemetry::start(Some(&bad), "puller").is_err());
     }
 }

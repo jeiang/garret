@@ -114,19 +114,16 @@ async fn dispatch(request: Request, state: &AppState) -> Response {
         Request::Fsck {
             verify_sizes,
             repair,
-        } => match gc {
-            Some(gc) => {
-                fsck::run(
-                    state,
-                    gc.orphan_grace(),
-                    fsck::QUIESCE_TIMEOUT,
-                    verify_sizes,
-                    repair,
-                )
-                .await
-            }
-            None => Ok(no_gc()),
-        },
+        } => {
+            fsck::run(
+                state,
+                state.orphan_grace,
+                fsck::QUIESCE_TIMEOUT,
+                verify_sizes,
+                repair,
+            )
+            .await
+        }
         Request::Prune { before, dry_run } => prune(state, before, dry_run).await,
         Request::DeletePushedBy {
             subject,
@@ -140,8 +137,7 @@ async fn dispatch(request: Request, state: &AppState) -> Response {
     })
 }
 
-/// The reply to a command that needs the `[gc]` section: `gc run`, and
-/// `fsck`, whose guards use the orphan grace.
+/// The reply to `gc run` without a `[gc]` section.
 fn no_gc() -> Response {
     Response::Error {
         message: "no [gc] section is configured".into(),

@@ -690,9 +690,9 @@ impl Storage {
         // `upload_part`): re-uploading a part is forbidden on S4, so
         // it fails once and the caller aborts the multipart.
         let mut timeouts = aws_sdk_s3::config::timeout::TimeoutConfig::builder()
-            .operation_timeout(Duration::from_secs(cfg.operation_timeout_secs));
+            .operation_timeout(Duration::from_secs(cfg.operation_timeout_secs.get()));
         if let Some(secs) = cfg.operation_attempt_timeout_secs {
-            timeouts = timeouts.operation_attempt_timeout(Duration::from_secs(secs));
+            timeouts = timeouts.operation_attempt_timeout(Duration::from_secs(secs.get()));
         }
         builder = builder.timeout_config(timeouts.build());
         Ok(Self {

@@ -443,9 +443,9 @@ async fn run() -> Result<()> {
         storage: Storage::new(&cfg.s3).await?,
         presign_ttl: Duration::from_secs(cfg.presign_ttl_secs),
         presigns: PresignCache::new(Duration::from_secs(cfg.presign_ttl_secs)),
-        bumps: Bumps::new(cfg.bump_debounce_secs),
-        db_read_budget: Duration::from_millis(cfg.db_read_budget_ms),
-        presign_budget: Duration::from_millis(cfg.presign_budget_ms),
+        bumps: Bumps::new(i64::try_from(cfg.bump_debounce_secs).unwrap_or(i64::MAX)),
+        db_read_budget: Duration::from_millis(cfg.db_read_budget_ms.get()),
+        presign_budget: Duration::from_millis(cfg.presign_budget_ms.get()),
         read_probe: ProbeCache::default(),
         http: reqwest::Client::new(),
     });
@@ -454,7 +454,7 @@ async fn run() -> Result<()> {
     tokio::spawn({
         let state = state.clone();
         let db_path = cfg.db_path.clone();
-        let timeout = Duration::from_secs(cfg.db_wait_timeout_secs);
+        let timeout = Duration::from_secs(cfg.db_wait_timeout_secs.get());
         async move {
             let opened = db::open_when_ready(&db_path, timeout)
                 .await

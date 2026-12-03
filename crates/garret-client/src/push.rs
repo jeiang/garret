@@ -570,10 +570,10 @@ impl Pusher {
             tokens: crate::auth::TokenSource::for_config(http, cfg)?,
             http: http.clone(),
             endpoint: cfg.endpoint.clone(),
-            jobs: cfg.jobs,
+            jobs: cfg.jobs.get(),
             zstd_level: cfg.zstd_level,
             max_retries: cfg.max_retries,
-            upload_idle: Duration::from_secs(cfg.upload_idle_secs),
+            upload_idle: Duration::from_secs(cfg.upload_idle_secs.get()),
         })
     }
 
