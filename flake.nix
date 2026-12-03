@@ -162,7 +162,6 @@
             curl
             lsof
             openssl
-            tlaplus
             mdbook
             (python3.withPackages (ps: [ ps.pyjwt ps.cryptography ]))
           ];

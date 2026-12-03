@@ -230,8 +230,8 @@ fn to_wire(findings: &[Finding]) -> (Vec<FsckRow>, Vec<FsckSizeMismatch>) {
 /// sweep by design). Only the row the listing saw is deleted: one gone since
 /// (GC evicted it, say) or replaced since (deleted and pushed again, so its
 /// blob is back) is skipped, not counted. A re-push rewrites `created_at`,
-/// so an unchanged `created_at` is the listed row (found by the TLA+ model,
-/// `verification/tla`). Returns the count actually deleted.
+/// so an unchanged `created_at` is the listed row. Returns the count actually
+/// deleted.
 async fn apply_repair(conn: &Arc<Mutex<Connection>>, findings: &[Finding]) -> Result<usize> {
     let (mut dangling, mut mismatched) = (0, 0);
     for f in findings {
@@ -444,8 +444,7 @@ mod tests {
         assert!(!db::exists(&conn, &c).unwrap());
     }
 
-    /// The TLA+ model's counterexample (`verification/tla/fsck_race.cfg`):
-    /// a dangling row is deleted and pushed again, blob and all, between
+    /// A dangling row is deleted and pushed again, blob and all, between
     /// fsck's listing and its repair. The healthy new row must survive.
     #[tokio::test]
     async fn a_row_pushed_again_since_the_listing_is_not_repaired() {

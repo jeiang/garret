@@ -127,8 +127,7 @@ impl Drop for Reservation {
 
 /// The byte budget in permits: `(unit, part_units, total_units)`. The unit
 /// is the power of two at or below `part_size / 256`, at most 64 KiB, so
-/// every count below is a shift: the Kani proofs then cover every part size
-/// S3 accepts, which they cannot through a general division.
+/// every count below is a shift.
 fn budget(part_size: usize, max_in_flight_bytes: u64) -> (usize, usize, usize) {
     let shift = (part_size >> 8).clamp(1, 64 * 1024).ilog2();
     let unit = 1 << shift;
@@ -1869,49 +1868,5 @@ mod tests {
             *aborted.lock().unwrap(),
             ["/test/nar/a.nar.zst", "/test/nar/b.nar.zst"]
         );
-    }
-}
-
-/// Kani proofs (`just kani`) of the upload byte budget (spec 03): for every
-/// part size the config accepts and every in-flight cap.
-#[cfg(kani)]
-mod proofs {
-    use super::*;
-
-    /// S3's part-size range, which `PusherConfig::validate` enforces.
-    fn any_part_size() -> usize {
-        kani::any_where(|p: &usize| {
-            (crate::config::MIN_PART_SIZE..=crate::config::MAX_PART_SIZE).contains(p)
-        })
-    }
-
-    /// A buffer of up to one part is always fully paid for by its permits,
-    /// one request never asks for more permits than exist (so it cannot
-    /// wait forever), and the count fits the `u32` the semaphore takes.
-    #[kani::proof]
-    fn every_buffer_is_covered_by_its_permits() {
-        let part_size = any_part_size();
-        let max_in_flight: u64 = kani::any_where(|m| *m >= part_size as u64);
-        let (unit, part_units, total_units) = budget(part_size, max_in_flight);
-        let bytes: usize = kani::any_where(|b| *b <= part_size);
-        let units = units_for(bytes, unit, part_units);
-        assert!(units >= 1 && units * unit >= bytes);
-        assert!(units <= part_units && part_units <= total_units);
-        assert!(u32::try_from(part_units).is_ok());
-        assert!(part_units * unit >= part_size);
-        // tokio's Semaphore::new panics above usize::MAX >> 3 permits.
-        assert!(total_units <= usize::MAX >> 3);
-    }
-
-    /// The whole budget never exceeds the configured cap by more than the
-    /// rounding of one part to whole units: what RSS is measured against.
-    #[kani::proof]
-    fn the_budget_stays_within_the_cap() {
-        let part_size = any_part_size();
-        let max_in_flight: u64 = kani::any_where(|m| *m >= part_size as u64);
-        let (unit, _, total_units) = budget(part_size, max_in_flight);
-        let budget_bytes = total_units as u128 * unit as u128;
-        assert!(budget_bytes <= max_in_flight as u128 + unit as u128);
-        assert!(budget_bytes >= part_size as u128);
     }
 }

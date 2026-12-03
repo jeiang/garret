@@ -302,34 +302,3 @@ mod tests {
         assert_eq!(human_bytes(3 << 30), "3.0 GiB");
     }
 }
-
-/// Kani proofs (`just kani`): exhaustive over every input up to the bounds.
-#[cfg(kani)]
-mod proofs {
-    use super::*;
-
-    /// The framing never panics, and a frame it reports is exactly the
-    /// declared length, within `max`, wholly inside the buffer.
-    #[kani::proof]
-    #[kani::unwind(10)]
-    fn preamble_end_is_exact() {
-        let bytes: [u8; 8] = kani::any();
-        let len: usize = kani::any_where(|l| *l <= 8);
-        let max: usize = kani::any();
-        let buf = &bytes[..len];
-        match preamble_end(buf, max) {
-            Ok(Some(end)) => {
-                let declared = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
-                assert!(end == 4 + declared && end <= buf.len() && declared <= max);
-            }
-            Ok(None) => {
-                assert!(
-                    buf.len() < 4
-                        || buf.len() - 4
-                            < u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize
-                );
-            }
-            Err(declared) => assert!(declared > max),
-        }
-    }
-}

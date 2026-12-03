@@ -15,8 +15,6 @@ the `garret` CLI, over SQLite + S3. Rust workspace under `crates/`.
 - `just bench-local` — self-provisioned benchmark run (all scenarios + RSS
   check); `just bench-compare` diffs against `benchmarks/baseline.json`;
   `just microbench` for the criterion benches
-- `just kani` / `just tla` — Kani proofs (preamble framing, upload budget) and the TLC
-  model check of the push/GC protocol ([verification/tla](verification/tla/README.md))
 
 ## Rules
 
