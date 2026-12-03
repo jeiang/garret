@@ -38,16 +38,10 @@ pub fn max_compressed_len(claimed_size: i64) -> usize {
 /// streaming output size.
 const SCRATCH: usize = 128 * 1024;
 
-/// Claimed NarSize from which the check runs on its own blocking thread,
-/// pipelined with the upload, instead of inline on the request's task.
-/// Below it a NAR is a few milliseconds of work, less than the thread
-/// handoff saves.
-const OFFLOAD_MIN: i64 = 4 * 1024 * 1024;
-
-/// Chunks queued for an offloaded check: enough to keep its thread busy
+/// Chunks queued for the check: enough to keep its thread busy
 /// while the request task reads, bounded so a slow check pushes back on
 /// the body instead of buffering it.
-const OFFLOAD_DEPTH: usize = 8;
+const QUEUE_DEPTH: usize = 8;
 
 /// The NarHash/NarSize check over a compressed NAR, fed chunk by chunk.
 struct Checker {
@@ -145,17 +139,6 @@ impl Checker {
     }
 }
 
-/// Where the check runs: inline on the request's task, or on a blocking
-/// thread the chunks are handed to.
-enum Engine {
-    Inline(Box<Checker>),
-    Offload {
-        /// Closed at end of stream, which tells the thread to finish.
-        tx: Option<PollSender<Bytes>>,
-        verdict: oneshot::Receiver<Result<(), String>>,
-    },
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// End of stream, and the NAR matched its claim.
@@ -172,7 +155,7 @@ pub enum Outcome {
 enum Wait {
     /// The client's body stream had nothing to give.
     Client,
-    /// The offloaded check was behind (its queue full) or finishing.
+    /// The check was behind (its queue full) or finishing.
     Verify,
 }
 
@@ -183,13 +166,16 @@ enum Wait {
 /// the multipart completed, only after — so a mismatch fails the store and
 /// `put_streaming` aborts it.
 ///
-/// A large NAR is checked on its own thread (pipelined: a mismatch found
-/// mid-stream surfaces a few chunks later, and always before EOF); a small
-/// one inline.
+/// The check runs on its own blocking thread, pipelined with the upload: a
+/// mismatch found mid-stream surfaces a few chunks later, and always before
+/// EOF. Even a small NAR is decoded while the body is still arriving.
 pub struct VerifiedNar<S> {
     inner: S,
-    engine: Engine,
-    /// A chunk read from `inner`, waiting for room in the offload queue.
+    /// The check thread's queue; closed at end of stream, which tells the
+    /// thread to finish.
+    tx: Option<PollSender<Bytes>>,
+    verdict: oneshot::Receiver<Result<(), String>>,
+    /// A chunk read from `inner`, waiting for room in the queue.
     pending: Option<Bytes>,
     /// How the stream ended, once it has: never poll again. `None` while
     /// streaming, and after a body error from `inner`.
@@ -205,49 +191,27 @@ pub struct VerifiedNar<S> {
 impl<S> VerifiedNar<S> {
     /// `claimed_hash` is the normalised `sha256:<nix-base32>` NarHash.
     pub fn new(inner: S, claimed_hash: &str, claimed_size: i64) -> std::io::Result<Self> {
-        Self::with_offload(
-            inner,
-            claimed_hash,
-            claimed_size,
-            claimed_size >= OFFLOAD_MIN,
-        )
-    }
-
-    fn with_offload(
-        inner: S,
-        claimed_hash: &str,
-        claimed_size: i64,
-        offload: bool,
-    ) -> std::io::Result<Self> {
-        let checker = Box::new(Checker::new(claimed_hash, claimed_size)?);
-        let engine = if offload {
-            let (tx, mut rx) = mpsc::channel::<Bytes>(OFFLOAD_DEPTH);
-            let (verdict_tx, verdict) = oneshot::channel();
-            tokio::task::spawn_blocking(move || {
-                let mut checker = checker;
-                let mut verdict = Ok(());
-                while let Some(chunk) = rx.blocking_recv() {
-                    if let Err(reason) = checker.feed(&chunk) {
-                        verdict = Err(reason);
-                        break;
-                    }
+        let mut checker = Checker::new(claimed_hash, claimed_size)?;
+        let (tx, mut rx) = mpsc::channel::<Bytes>(QUEUE_DEPTH);
+        let (verdict_tx, verdict) = oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let mut verdict = Ok(());
+            while let Some(chunk) = rx.blocking_recv() {
+                if let Err(reason) = checker.feed(&chunk) {
+                    verdict = Err(reason);
+                    break;
                 }
-                // Dropping `rx` here closes the queue: the request task
-                // stops reading and collects this verdict.
-                drop(rx);
-                let verdict = verdict.and_then(|()| checker.finish());
-                let _ = verdict_tx.send(verdict);
-            });
-            Engine::Offload {
-                tx: Some(PollSender::new(tx)),
-                verdict,
             }
-        } else {
-            Engine::Inline(checker)
-        };
+            // Dropping `rx` here closes the queue: the request task stops
+            // reading and collects this verdict.
+            drop(rx);
+            let verdict = verdict.and_then(|()| checker.finish());
+            let _ = verdict_tx.send(verdict);
+        });
         Ok(Self {
             inner,
-            engine,
+            tx: Some(PollSender::new(tx)),
+            verdict,
             pending: None,
             outcome: None,
             waiting: None,
@@ -274,13 +238,10 @@ impl<S> VerifiedNar<S> {
         Poll::Ready(Some(Err(error)))
     }
 
-    /// The offloaded check's verdict, once its thread has finished.
+    /// The check's verdict, once its thread has finished.
     fn poll_verdict(&mut self, cx: &mut Context<'_>) -> Poll<Option<anyhow::Result<Bytes>>> {
-        let Engine::Offload { tx, verdict } = &mut self.engine else {
-            unreachable!("only an offloaded check has a verdict to wait for");
-        };
-        *tx = None;
-        let verdict = match verdict.poll_unpin(cx) {
+        self.tx = None;
+        let verdict = match self.verdict.poll_unpin(cx) {
             Poll::Ready(verdict) => verdict,
             Poll::Pending => {
                 self.waiting = Some((Wait::Verify, Instant::now()));
@@ -323,7 +284,7 @@ where
         if this.outcome.is_some() {
             return Poll::Ready(None);
         }
-        if let Engine::Offload { tx: Some(tx), .. } = &mut this.engine
+        if let Some(tx) = &mut this.tx
             && let Some(chunk) = this.pending.take()
         {
             // Queued before it is passed on, so the check sees every byte
@@ -341,7 +302,7 @@ where
                 Poll::Ready(_) => return this.poll_verdict(cx),
             }
         }
-        if let Engine::Offload { tx: None, .. } = this.engine {
+        if this.tx.is_none() {
             return this.poll_verdict(cx);
         }
         let next = match Pin::new(&mut this.inner).poll_next(cx) {
@@ -352,27 +313,12 @@ where
             }
         };
         match next {
-            Some(Ok(chunk)) => match &mut this.engine {
-                Engine::Inline(checker) => match checker.feed(&chunk) {
-                    Ok(()) => Poll::Ready(Some(Ok(chunk))),
-                    Err(reason) => this.refuse(reason),
-                },
-                Engine::Offload { .. } => {
-                    this.pending = Some(chunk);
-                    Pin::new(this).poll_next(cx)
-                }
-            },
+            Some(Ok(chunk)) => {
+                this.pending = Some(chunk);
+                Pin::new(this).poll_next(cx)
+            }
             Some(Err(e)) => Poll::Ready(Some(Err(e.into()))),
-            None => match &mut this.engine {
-                Engine::Inline(checker) => match checker.finish() {
-                    Ok(()) => {
-                        this.outcome = Some(Outcome::Accepted);
-                        Poll::Ready(None)
-                    }
-                    Err(reason) => this.refuse(reason),
-                },
-                Engine::Offload { .. } => this.poll_verdict(cx),
-            },
+            None => this.poll_verdict(cx),
         }
     }
 }
@@ -397,29 +343,12 @@ mod tests {
     /// Streams `compressed` through the verifier in small chunks; returns
     /// the bytes that came out and how the stream ended.
     ///
-    /// Both engines run, and must agree on the verdict.
     async fn run(compressed: &[u8], hash: &str, size: i64) -> (Vec<u8>, Option<Outcome>) {
-        let inline = run_on(compressed, hash, size, false).await;
-        let offloaded = run_on(compressed, hash, size, true).await;
-        assert_eq!(inline.1, offloaded.1, "the engines disagree");
-        if inline.1 == Some(Outcome::Accepted) {
-            assert_eq!(inline.0, offloaded.0);
-        }
-        inline
-    }
-
-    async fn run_on(
-        compressed: &[u8],
-        hash: &str,
-        size: i64,
-        offload: bool,
-    ) -> (Vec<u8>, Option<Outcome>) {
         let chunks: Vec<Result<Bytes, std::io::Error>> = compressed
             .chunks(1000)
             .map(|c| Ok(Bytes::copy_from_slice(c)))
             .collect();
-        let mut nar =
-            VerifiedNar::with_offload(futures::stream::iter(chunks), hash, size, offload).unwrap();
+        let mut nar = VerifiedNar::new(futures::stream::iter(chunks), hash, size).unwrap();
         let mut passed = Vec::new();
         while let Some(item) = nar.next().await {
             match item {
@@ -471,10 +400,9 @@ mod tests {
     #[tokio::test]
     async fn a_wrong_nar_size_is_refused_either_way() {
         let (_, compressed, hash, size) = nar();
-        // Claimed too small: refused as soon as the NAR outgrows it.
-        let (passed, refused) = run(&compressed, &hash, size - 1).await;
+        // Claimed too small: refused once the check sees the NAR outgrow it.
+        let (_, refused) = run(&compressed, &hash, size - 1).await;
         assert_refused(refused, "larger than its claimed NarSize");
-        assert!(passed.len() < compressed.len());
         // Claimed too large: refused at end of stream.
         assert_refused(run(&compressed, &hash, size + 1).await.1, "NarSize is");
     }
@@ -530,10 +458,8 @@ mod tests {
         let chunks = vec![Ok::<_, std::io::Error>(Bytes::from_static(b"nar"))];
         let mut nar = VerifiedNar {
             inner: futures::stream::iter(chunks),
-            engine: Engine::Offload {
-                tx: Some(PollSender::new(tx)),
-                verdict,
-            },
+            tx: Some(PollSender::new(tx)),
+            verdict,
             pending: None,
             outcome: None,
             waiting: None,
@@ -565,11 +491,11 @@ mod tests {
                     tokio::time::sleep(STALL).await;
                     Ok(Bytes::from(second))
                 }));
-        let mut nar = VerifiedNar::with_offload(Box::pin(body), &hash, size, false).unwrap();
+        let mut nar = VerifiedNar::new(Box::pin(body), &hash, size).unwrap();
         while let Some(item) = nar.next().await {
             item.unwrap();
         }
-        let (client_wait, verify_wait) = nar.waits();
+        let (client_wait, _) = nar.waits();
         assert_eq!(nar.into_outcome(), Some(Outcome::Accepted));
         assert!(
             client_wait >= STALL / 2,
@@ -579,7 +505,6 @@ mod tests {
             client_wait < STALL * 20,
             "client wait {client_wait:?} is implausible"
         );
-        assert_eq!(verify_wait, Duration::ZERO, "an inline check never waits");
     }
 
     /// A body that breaks off with a client error reached no verdict: it is
@@ -587,18 +512,14 @@ mod tests {
     #[tokio::test]
     async fn a_client_body_error_leaves_no_outcome() {
         let (_, compressed, hash, size) = nar();
-        for offload in [false, true] {
-            let chunks = vec![
-                Ok(Bytes::copy_from_slice(&compressed[..compressed.len() / 2])),
-                Err(std::io::Error::other("client went away")),
-            ];
-            let mut nar =
-                VerifiedNar::with_offload(futures::stream::iter(chunks), &hash, size, offload)
-                    .unwrap();
-            assert!(nar.next().await.unwrap().is_ok());
-            let error = nar.next().await.unwrap().unwrap_err();
-            assert!(error.to_string().contains("client went away"), "{error}");
-            assert_eq!(nar.into_outcome(), None, "offload: {offload}");
-        }
+        let chunks = vec![
+            Ok(Bytes::copy_from_slice(&compressed[..compressed.len() / 2])),
+            Err(std::io::Error::other("client went away")),
+        ];
+        let mut nar = VerifiedNar::new(futures::stream::iter(chunks), &hash, size).unwrap();
+        assert!(nar.next().await.unwrap().is_ok());
+        let error = nar.next().await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("client went away"), "{error}");
+        assert_eq!(nar.into_outcome(), None);
     }
 }

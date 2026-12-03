@@ -32,7 +32,7 @@ use axum::{
 };
 use futures::StreamExt;
 use garret_common::{
-    Preamble, is_store_hash, sha256_nix32, store_basename, unix_now,
+    Preamble, is_store_hash, store_basename, unix_now,
     wire::{self, Discovery, Oidc, UploadAck},
 };
 use serde_json::json;
@@ -622,11 +622,7 @@ async fn store_upload(
             return Err(anyhow::anyhow!("stored a NAR the check never accepted").into());
         }
     }
-    let (digest, file_size) = stored?;
-
-    // Server-computed over exactly the bytes stored — what nix checks the
-    // redirected download against.
-    object.file_hash = sha256_nix32(&digest);
+    let file_size = stored?;
     object.file_size = file_size;
     object.sigs = narinfo::sign(&object, &state.store_dir, &state.keys)?;
     let at = unix_now();
@@ -658,7 +654,7 @@ fn take_preamble(buf: &mut Vec<u8>) -> Result<Option<Preamble>, Error> {
 }
 
 /// Checks the preamble and turns it into an unsigned [`Object`]; the blob's
-/// `FileHash`/`FileSize` and the signatures are filled in once it is stored.
+/// `FileSize` and the signatures are filled in once it is stored.
 ///
 /// Every field lands in the DB, the narinfo or the signed fingerprint, so
 /// each must be what nix itself would produce: the store path is exactly
@@ -716,7 +712,7 @@ fn build_object(
         // agree on the spelling nix signs over.
         nar_hash: narinfo::normalize_hash(&preamble.nar_hash).map_err(|e| bad(format!("{e:#}")))?,
         nar_size: preamble.nar_size,
-        file_hash: String::new(),
+        file_hash: None,
         file_size: 0,
         deriver,
         ca: preamble.ca.clone(),
@@ -970,7 +966,7 @@ mod tests {
     async fn a_nar_that_does_not_match_its_claim_is_refused_before_it_is_stored() {
         use sha2::{Digest, Sha256};
         let nar = b"nix-archive-1 and then some".repeat(100);
-        let hash_of = |bytes: &[u8]| sha256_nix32(&Sha256::digest(bytes));
+        let hash_of = |bytes: &[u8]| garret_common::sha256_nix32(&Sha256::digest(bytes));
         let size = nar.len() as i64;
         let claims = [
             ("wrong NarHash", hash_of(b"another NAR"), size, "NarHash is"),

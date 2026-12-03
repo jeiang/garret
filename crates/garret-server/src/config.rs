@@ -38,9 +38,8 @@ pub struct S3Config {
     pub operation_attempt_timeout_secs: Option<NonZeroU64>,
     /// SigV4-sign upload bodies (a SHA-256 pass over every stored byte).
     /// Off unless set: uploads send `UNSIGNED-PAYLOAD` with a CRC32 checksum
-    /// S3 verifies, and the blob's own SHA-256 is the FileHash nix checks
-    /// on download. Turn on for a store that refuses unsigned
-    /// payloads.
+    /// S3 verifies, and nix checks the NarHash of what it downloads. Turn on
+    /// for a store that refuses unsigned payloads.
     #[serde(default)]
     pub sign_payload: bool,
 }

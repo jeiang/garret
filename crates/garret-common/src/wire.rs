@@ -132,8 +132,9 @@ pub struct ObjectDetail {
     pub nar_hash: String,
     /// Uncompressed NAR size in bytes.
     pub nar_size: i64,
-    /// Stored (compressed) blob hash.
-    pub file_hash: String,
+    /// Stored (compressed) blob hash; absent for objects stored since the
+    /// Pusher stopped computing it.
+    pub file_hash: Option<String>,
     /// Stored (compressed) blob size in bytes.
     pub file_size: i64,
     /// Deriving `.drv` store path, if known.
