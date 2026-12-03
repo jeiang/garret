@@ -20,7 +20,6 @@ use aws_sdk_s3::{
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
-use sha2::{Digest, Sha256};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
@@ -525,13 +524,11 @@ fn checksum_crc32(chunks: &[Bytes]) -> String {
 }
 
 /// The upload body as consumed so far. It owns the read cursor (an overshoot
-/// `carry` left by a split chunk), the running hash and the byte count, so
-/// FileHash and FileSize always describe the same bytes: exactly
-/// those appended to a part.
+/// `carry` left by a split chunk) and the byte count, so FileSize describes
+/// exactly the bytes appended to parts.
 struct BodyReader<S> {
     body: S,
     carry: Option<Bytes>,
-    hasher: Sha256,
     /// Bytes appended to parts so far.
     received: u64,
     started: Instant,
@@ -547,7 +544,6 @@ where
         Self {
             body,
             carry: None,
-            hasher: Sha256::new(),
             received: 0,
             started: Instant::now(),
             idle,
@@ -555,7 +551,7 @@ where
     }
 
     /// The next chunk not yet appended: the carry first, so leftover bytes
-    /// are never skipped, then the body. Neither hashed nor counted here.
+    /// are never skipped, then the body. Not counted here.
     async fn next(&mut self, phase: &'static str) -> Result<Option<Bytes>> {
         if let Some(left) = self.carry.take() {
             return Ok(Some(left));
@@ -575,11 +571,9 @@ where
         }
     }
 
-    /// Hashes and counts `bytes` as they go into `part`, while still
-    /// cache-hot. The chunk is moved, not copied: it is a slice of hyper's
-    /// read buffer and stays one.
+    /// Counts `bytes` as they go into `part`. The chunk is moved, not copied:
+    /// it is a slice of hyper's read buffer and stays one.
     fn append(&mut self, part: &mut Part, bytes: Bytes) {
-        self.hasher.update(&bytes);
         self.received += bytes.len() as u64;
         part.len += bytes.len();
         part.chunks.push(bytes);
@@ -625,8 +619,8 @@ where
         Ok(false)
     }
 
-    fn finish(self) -> (Vec<u8>, i64) {
-        (self.hasher.finalize().to_vec(), self.received as i64)
+    fn finish(self) -> i64 {
+        self.received as i64
     }
 }
 
@@ -712,8 +706,7 @@ impl Storage {
         Ok(())
     }
 
-    /// Streams a body to S3, hashing the bytes as they pass.
-    /// Returns the sha256 of exactly what was stored, and its length.
+    /// Streams a body to S3 and returns the length of exactly what was stored.
     ///
     /// One part is held at a time — as the request body's own chunks, never a
     /// copy of them — and a global permit is taken **before** each read, so
@@ -733,7 +726,7 @@ impl Storage {
         body: S,
         limits: &UploadLimits,
         first_part_hint: usize,
-    ) -> Result<(Vec<u8>, i64)>
+    ) -> Result<i64>
     where
         S: Stream<Item = Result<Bytes, E>> + Unpin,
         E: std::fmt::Display,
@@ -748,7 +741,7 @@ impl Storage {
         // upload would otherwise record nothing.
         metrics::counter!("garret_upload_s3_part_wait_milliseconds_total")
             .increment(part_wait.as_millis() as u64);
-        if let Ok((_, size)) = &stored {
+        if let Ok(size) = &stored {
             tracing::Span::current().record("blob.bytes", *size);
         }
         stored
@@ -761,7 +754,7 @@ impl Storage {
         limits: &UploadLimits,
         first_part_hint: usize,
         part_wait: &mut Duration,
-    ) -> Result<(Vec<u8>, i64)>
+    ) -> Result<i64>
     where
         S: Stream<Item = Result<Bytes, E>> + Unpin,
         E: std::fmt::Display,
@@ -1276,10 +1269,7 @@ mod tests {
                     break;
                 }
             }
-            assert_eq!(
-                reader.finish(),
-                (Sha256::digest(&whole).to_vec(), whole.len() as i64)
-            );
+            assert_eq!(reader.finish(), whole.len() as i64);
             sizes
         })
     }
@@ -1527,7 +1517,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(stored, (Sha256::digest(&body).to_vec(), body.len() as i64));
+        assert_eq!(stored, body.len() as i64);
 
         let mut parts = seen.lock().expect("seen lock").clone();
         parts.sort_by_key(|p| p.number);
@@ -1654,9 +1644,8 @@ mod tests {
         .expect("uploads wedged on the shared part budget")
         .unwrap();
 
-        let digest = Sha256::digest(&body).to_vec();
-        for (hash, len) in stored {
-            assert_eq!((hash, len), (digest.clone(), body.len() as i64));
+        for len in stored {
+            assert_eq!(len, body.len() as i64);
         }
     }
 
@@ -1688,7 +1677,7 @@ mod tests {
         .await
         .expect("a small upload waited for a whole part")
         .unwrap();
-        assert_eq!(stored, (Sha256::digest(&body).to_vec(), 1000));
+        assert_eq!(stored, 1000);
         drop(held);
         assert_eq!(limits.in_flight_bytes(), 0);
     }
@@ -1716,11 +1705,11 @@ mod tests {
         assert_eq!(limits.in_flight_bytes(), 0);
     }
 
-    /// FileHash and FileSize describe exactly the stored bytes when
+    /// FileSize describes exactly the stored bytes when
     /// chunks straddle the first part, later part boundaries and the hint,
     /// and when one chunk spans several parts.
     #[tokio::test]
-    async fn hash_and_length_cover_the_stored_bytes_across_boundaries() {
+    async fn the_length_covers_the_stored_bytes_across_boundaries() {
         let storage = fake_s3().await;
         let limits = UploadLimits::new(1024, 2, 8192, IDLE);
         let body: Vec<u8> = (0..5000u32).map(|i| (i * 7) as u8).collect();
@@ -1741,7 +1730,7 @@ mod tests {
                 .put_streaming(&key_for("straddle"), chunked(&body, sizes), &limits, 1024)
                 .await
                 .unwrap();
-            assert_eq!(stored, (Sha256::digest(&body).to_vec(), 5000));
+            assert_eq!(stored, 5000);
         }
         // A body ending exactly at its hint, then an empty chunk: the probe
         // past the hint skips it and the body is accepted whole.
@@ -1755,7 +1744,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(stored, (Sha256::digest(small).to_vec(), 500));
+        assert_eq!(stored, 500);
     }
 
     /// A body that fills its hint and then goes quiet stalls in the probe

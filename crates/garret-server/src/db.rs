@@ -23,8 +23,10 @@ pub struct Object {
     pub nar_hash: String,
     /// Size of the uncompressed NAR in bytes.
     pub nar_size: i64,
-    /// Hash of the stored zstd blob, computed server-side during upload.
-    pub file_hash: String,
+    /// Hash of the stored zstd blob. Only objects stored by older Pushers
+    /// have one: nix checks NarHash after decompressing, so it adds nothing.
+    /// Stored as an empty string when absent.
+    pub file_hash: Option<String>,
     /// Size of the stored zstd blob in bytes; what quota accounting counts.
     pub file_size: i64,
     /// Deriving `.drv` store path, when the client reported one.
@@ -323,7 +325,7 @@ pub fn insert_object(conn: &mut Connection, obj: &Object, now: i64) -> Result<()
             obj.name,
             obj.nar_hash,
             obj.nar_size,
-            obj.file_hash,
+            obj.file_hash.as_deref().unwrap_or_default(),
             obj.file_size,
             obj.deriver,
             obj.ca,
@@ -382,7 +384,7 @@ pub fn get_object_and_last_accessed(
                 name: row.get(1)?,
                 nar_hash: row.get(2)?,
                 nar_size: row.get(3)?,
-                file_hash: row.get(4)?,
+                file_hash: Some(row.get::<_, String>(4)?).filter(|hash| !hash.is_empty()),
                 file_size: row.get(5)?,
                 deriver: row.get(6)?,
                 ca: row.get(7)?,

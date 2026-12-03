@@ -169,7 +169,9 @@ pub fn render(obj: &Object) -> String {
     out.push_str(wire::NAR_SUFFIX);
     out.push('\n');
     out.push_str("Compression: zstd\n");
-    let _ = writeln!(out, "FileHash: {}", obj.file_hash);
+    if let Some(file_hash) = &obj.file_hash {
+        let _ = writeln!(out, "FileHash: {file_hash}");
+    }
     // Sizes are non-negative: the Pusher checks a claimed NarSize against the
     // NAR it received, and FileSize is the blob it wrote.
     out.push_str("FileSize: ");
@@ -208,7 +210,7 @@ mod tests {
         Object {
             nar_hash: "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73".into(),
             nar_size: 4096,
-            file_hash: "sha256:1q6zw3dd7l2vnwk06rlnzwl8g1582sbagj6hccngspc7yvhrip52".into(),
+            file_hash: Some("sha256:1q6zw3dd7l2vnwk06rlnzwl8g1582sbagj6hccngspc7yvhrip52".into()),
             file_size: 1024,
             ..crate::testing::object("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
                 .named("hello-1.0")

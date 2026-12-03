@@ -123,7 +123,7 @@ pub fn object(hash: &str) -> Object {
         name: "thing".into(),
         nar_hash: "sha256:x".into(),
         nar_size: 10,
-        file_hash: "sha256:y".into(),
+        file_hash: Some("sha256:y".into()),
         file_size: 5,
         deriver: None,
         ca: None,

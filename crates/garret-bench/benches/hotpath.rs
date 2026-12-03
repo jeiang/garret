@@ -1,7 +1,7 @@
 //! Micro-benchmarks for the per-byte costs on the push hot path:
 //! client-side zstd at the corpus's compressibility
-//! mix, plus stand-ins for the Pusher's SHA-256 over the stored stream, its
-//! NarHash check (zstd decode + SHA-256 of the NAR) and preamble framing.
+//! mix, plus stand-ins for the Pusher's NarHash check (zstd decode + SHA-256
+//! of the NAR) and preamble framing.
 //! The stand-ins call the same `sha2`/`zstd` primitives, not the server's
 //! code, so they measure a lower bound on the Pusher's cost.
 //!
@@ -56,22 +56,6 @@ fn compression(c: &mut Criterion) {
     group.finish();
 }
 
-/// Stand-in for the Pusher's SHA-256 over the stored bytes: a plain `sha2`
-/// digest, without `put_streaming`'s part buffering or upload.
-fn hashing(c: &mut Criterion) {
-    let input = body(0);
-    let mut group = c.benchmark_group("sha256");
-    group.throughput(Throughput::Bytes(BODY_SIZE as u64));
-    group.bench_function("digest", |b| {
-        b.iter(|| {
-            let mut hasher = Sha256::new();
-            hasher.update(black_box(input.as_slice()));
-            hasher.finalize()
-        })
-    });
-    group.finish();
-}
-
 /// Stand-in for the Pusher's NarHash check: `zstd` decode piped
 /// into `sha2`, not `verify.rs`'s `VerifiedNar`. Throughput is per
 /// uncompressed byte, at the client's default level.
@@ -117,5 +101,5 @@ fn framing(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, compression, hashing, verifying, framing);
+criterion_group!(benches, compression, verifying, framing);
 criterion_main!(benches);

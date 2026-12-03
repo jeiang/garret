@@ -43,6 +43,6 @@ bench-compare baseline="benchmarks/baseline.json" current="bench-results.json":
 bench-baseline:
 	cp bench-results.json benchmarks/baseline.json
 
-# In-process micro-benchmarks: zstd, sha256, preamble framing
+# In-process micro-benchmarks: zstd, the NAR check, preamble framing
 microbench:
 	cargo bench -p garret-bench
