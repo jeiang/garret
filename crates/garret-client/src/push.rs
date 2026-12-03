@@ -870,16 +870,9 @@ const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 /// generous because the server stops reading on purpose while it waits for a
 /// part slot behind other uploads). Retryable: negotiation
 /// makes the retry idempotent, and a fresh connection may well not stall.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("upload stalled: no progress for {0:?}")]
 struct Stalled(Duration);
-
-impl std::fmt::Display for Stalled {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "upload stalled: no progress for {:?}", self.0)
-    }
-}
-
-impl std::error::Error for Stalled {}
 
 /// When an upload last made progress: the moment the connection last took a
 /// body chunk. Milliseconds since `start`, so ticking needs no lock.
@@ -953,56 +946,30 @@ async fn unless_stalled<T>(
 /// The Pusher refused an upload with a non-2xx status other than a shed.
 /// Typed so [`Pusher::push_one`] renews the token on a 401 and
 /// [`is_retryable`] reads the status instead of searching the message.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("upload rejected with {status}: {body}")]
 struct Rejected {
     status: StatusCode,
     body: String,
 }
 
-impl std::fmt::Display for Rejected {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "upload rejected with {}: {}", self.status, self.body)
-    }
-}
-
-impl std::error::Error for Rejected {}
-
 /// The Negotiation got a 403: the Pusher's policy refuses this identity, now
 /// and on every retry. Typed so the watcher can say so loudly. A 401 that
 /// survives renewal is not this: it can be transient (JWKS outage), so it is
 /// an ordinary failure.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("negotiation rejected with 403 Forbidden: {0}")]
 pub(crate) struct Refused(
     /// The Pusher's explanation, as sent.
     pub(crate) String,
 );
 
-impl std::fmt::Display for Refused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "negotiation rejected with {}: {}",
-            StatusCode::FORBIDDEN,
-            self.0
-        )
-    }
-}
-
-impl std::error::Error for Refused {}
-
 /// The server turned the upload away (429, or a 503 with `Retry-After`) and
 /// said when to come back. Typed so [`Backoff`] waits out `Retry-After`
 /// instead of parsing the message.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("server asked to retry after {0:?}")]
 struct Shed(Duration);
-
-impl std::fmt::Display for Shed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "server asked to retry after {:?}", self.0)
-    }
-}
-
-impl std::error::Error for Shed {}
 
 /// How long one path keeps waiting out 429s and other pushers' uploads before
 /// it fails: long enough to queue behind several multi-minute uploads, short

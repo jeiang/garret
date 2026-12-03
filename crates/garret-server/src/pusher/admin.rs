@@ -329,23 +329,24 @@ async fn prune(state: &AppState, before: i64, dry_run: bool) -> Result<Response>
 /// write by anything that can reach the file) into a valid signature. Rows that
 /// fail are counted as refused and left untouched.
 async fn resign(state: &AppState) -> Result<Response> {
-    /// Rows per lock hold: pushes wait at most one chunk's reads or writes.
-    const CHUNK: usize = 500;
-    let hashes: Vec<String> = db_run(&state.conn, |conn| db::all_hashes(conn))
-        .await?
-        .into_iter()
-        .collect();
     let mut resigned = 0;
     let mut refused = 0;
-    for chunk in hashes.chunks(CHUNK) {
-        let chunk = chunk.to_vec();
-        let objects = db_run(&state.conn, move |conn| {
-            chunk
+    // A page of rows per lock hold, in key order: pushes wait at most one
+    // page's reads or writes.
+    let mut cursor: Option<String> = None;
+    loop {
+        let after = cursor.take();
+        let (last, objects) = db_run(&state.conn, move |conn| {
+            let rows = db::objects_after(conn, after.as_deref())?;
+            let objects = rows
                 .iter()
-                .filter_map(|hash| db::get_object(conn, hash).transpose())
-                .collect::<Result<Vec<_>>>()
+                .filter_map(|row| db::get_object(conn, &row.store_path_hash).transpose())
+                .collect::<Result<Vec<_>>>()?;
+            Ok((rows.last().map(|row| row.store_path_hash.clone()), objects))
         })
         .await?;
+        let Some(last) = last else { break };
+        cursor = Some(last);
         let mut updates = Vec::new();
         for object in objects {
             if !narinfo::verify(&object, &state.store_dir, &state.keys) {

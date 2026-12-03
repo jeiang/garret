@@ -44,7 +44,9 @@ zstd = "0.13"
 # No legacy `rustls` feature on aws-sdk-s3: it selects the hyper 0.14 /
 # rustls 0.21 client. `default-https-client` brings hyper 1 + rustls 0.23.
 # sigv4a (multi-region access points) is unused.
-aws-config = { version = "1", features = ["behavior-version-latest"] }
+# No default features: credentials come from the config or the environment,
+# so the SSO and credential-process providers are left out.
+aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
 aws-sdk-s3 = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "http-1x", "rt-tokio"] }
 base64 = "0.22"
 # aws_lc_rs: aws-lc-rs is already in the tree via rustls 0.23; rust_crypto would add the rsa crate stack.
@@ -55,6 +57,7 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+thiserror = "2"
 toml = "0.9"
 
 # x86_64 gets SHA-NI via sha2's runtime detection; aarch64 needs the asm

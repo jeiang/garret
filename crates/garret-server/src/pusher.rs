@@ -18,7 +18,7 @@ use crate::{
     db::{self, Object},
     inflight::{self, InFlight},
     metrics as garret_metrics, narinfo,
-    storage::{self, Storage, UploadLimits},
+    storage::{self, Storage, UploadError, UploadLimits},
 };
 use anyhow::{Context, Result};
 use axum::{
@@ -312,20 +312,24 @@ impl IntoResponse for Error {
 /// fresh id and the caller gets only the id to quote back.
 impl From<anyhow::Error> for Error {
     fn from(e: anyhow::Error) -> Self {
-        if let Some(over) = e.downcast_ref::<storage::BodyOverLimit>() {
-            return Error::refused(over.to_string());
+        let cause = e.downcast_ref::<UploadError>();
+        if let Some(UploadError::OverLimit(over)) = cause {
+            return Error::refused(over.clone());
         }
         let id = format!("{:016x}", fastrand::u64(..));
-        let reason = if e.downcast_ref::<storage::ClientBodyError>().is_some() {
+        let reason = match cause {
             // A sender that stalled or dropped mid-body failed; the server
             // did not. Same id and 500, but a warning rather than an error.
-            tracing::warn!(error_id = %id, kind = "client_body", "client body failed: {e:#}");
-            "client_body"
-        } else {
-            tracing::error!(error_id = %id, "{e:#}");
-            if e.downcast_ref::<storage::S3Failure>().is_some() {
+            Some(UploadError::ClientBody(_)) => {
+                tracing::warn!(error_id = %id, kind = "client_body", "client body failed: {e:#}");
+                "client_body"
+            }
+            Some(UploadError::S3(_)) => {
+                tracing::error!(error_id = %id, "{e:#}");
                 "storage"
-            } else {
+            }
+            _ => {
+                tracing::error!(error_id = %id, "{e:#}");
                 "internal"
             }
         };
@@ -1067,7 +1071,7 @@ mod tests {
     #[test]
     fn a_client_body_failure_is_a_warning_with_the_same_response() {
         let (err, log) = capture_logs(|| {
-            Error::from(anyhow::Error::new(storage::ClientBodyError(
+            Error::from(anyhow::Error::new(UploadError::ClientBody(
                 "upload body stalled".into(),
             )))
         });

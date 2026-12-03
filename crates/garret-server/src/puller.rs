@@ -31,12 +31,16 @@ use serde::Deserialize;
 /// on their blocking thread ([`db_read`]).
 type Conn = Arc<tokio::sync::Mutex<rusqlite::Connection>>;
 
+/// The pull-path connection, locked on the blocking thread that uses it
+/// ([`db_read`]).
+type PullConn = Arc<Mutex<rusqlite::Connection>>;
+
 /// The Puller's database connections, opened together once the Pusher has
 /// created the database. Separate connections, so neither a bump flush
 /// waiting on a Pusher write nor a slow browse query ever holds up
 /// a pull-path read.
 struct Db {
-    pull: Conn,
+    pull: PullConn,
     bump: Conn,
     browse: Conn,
 }
@@ -294,39 +298,18 @@ where
 }
 
 /// A pull-path database read under the configured budget, queueing for the
-/// connection included. The lock is taken on the
-/// blocking thread, not awaited before it: holding the connection across the
-/// hand-off to the blocking pool serializes that hand-off and costs about 15%
-/// of pull throughput at 20 concurrent clients. A read queued behind a wedged
-/// holder keeps its thread, and checks the deadline under the lock so it never
-/// runs once its request has been answered.
-async fn db_read<T, F>(conn: Conn, budget: Duration, read: F) -> Result<T, Degraded>
+/// connection included. The lock is taken on the blocking thread, not awaited
+/// before it: holding the connection across the hand-off to the blocking pool
+/// serializes that hand-off and costs about 15% of pull throughput at 20
+/// concurrent clients. A read queued behind a wedged holder keeps its thread,
+/// and never runs once its request has been answered.
+async fn db_read<T, F>(conn: PullConn, budget: Duration, read: F) -> Result<T, Degraded>
 where
     F: FnOnce(&rusqlite::Connection) -> anyhow::Result<T> + Send + 'static,
     T: Send + 'static,
 {
     let deadline = Instant::now() + budget;
-    let span = tracing::debug_span!(
-        "db.call",
-        db.conn = "pull",
-        db.lock_wait_ms = tracing::field::Empty,
-    );
-    let task = tokio::task::spawn_blocking(move || {
-        let _entered = span.enter();
-        let waited = Instant::now();
-        let conn = conn.blocking_lock();
-        let waited = waited.elapsed();
-        metrics::histogram!(crate::metrics::DB_LOCK_WAIT_SECONDS, "conn" => "pull").record(waited);
-        span.record("db.lock_wait_ms", waited.as_millis() as u64);
-        if Instant::now() > deadline {
-            anyhow::bail!("pull read abandoned: budget elapsed while queued");
-        }
-        read(&conn)
-    });
-    let task = async {
-        task.await
-            .unwrap_or_else(|e| Err(anyhow::anyhow!("pull database task failed: {e}")))
-    };
+    let task = db::run_locked(&conn, "pull", true, Some(deadline), move |conn| read(conn));
     match tokio::time::timeout(budget, task).await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(e)) => {
@@ -465,7 +448,7 @@ async fn run() -> Result<()> {
                     bump.busy_timeout(BUMP_BUSY_TIMEOUT)?;
                     let conn = |conn| Arc::new(tokio::sync::Mutex::new(conn));
                     let db = Db {
-                        pull: conn(pull),
+                        pull: Arc::new(Mutex::new(pull)),
                         bump: conn(bump),
                         browse: conn(db::open(&db_path, false)?),
                     };
@@ -624,7 +607,7 @@ async fn ready_deep(State(state): State<Arc<AppState>>) -> Response {
 
 /// Fetches the first byte of the most recently accessed blob through a
 /// presigned URL. An empty cache has nothing to read, so it passes.
-async fn probe_read(state: &AppState, conn: Conn) -> Result<(), String> {
+async fn probe_read(state: &AppState, conn: PullConn) -> Result<(), String> {
     let read = |conn: &rusqlite::Connection| {
         db::most_recently_accessed(conn).context("deep readiness probe")
     };
@@ -838,6 +821,14 @@ mod tests {
         wrap(rusqlite::Connection::open_in_memory().unwrap())
     }
 
+    fn wrap_pull(conn: rusqlite::Connection) -> PullConn {
+        Arc::new(Mutex::new(conn))
+    }
+
+    fn pull_conn() -> PullConn {
+        wrap_pull(rusqlite::Connection::open_in_memory().unwrap())
+    }
+
     /// Stands in for a wedged statement: blocks its thread until the test
     /// sends on `gate`'s sender, and fails if that never comes.
     fn wedge(gate: &std::sync::mpsc::Receiver<()>) -> anyhow::Result<()> {
@@ -850,7 +841,10 @@ mod tests {
     #[tokio::test]
     async fn a_wedged_read_trips_the_budget_instead_of_hanging() {
         let (release, gate) = std::sync::mpsc::channel();
-        let got = db_read(conn(), Duration::from_millis(25), move |_| wedge(&gate)).await;
+        let got = db_read(pull_conn(), Duration::from_millis(25), move |_| {
+            wedge(&gate)
+        })
+        .await;
         let _ = release.send(());
         assert_eq!(got, Err(Degraded::DbTimeout));
     }
@@ -859,7 +853,7 @@ mod tests {
     /// and the next read queues behind it. Its budget must trip too.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_read_queued_behind_a_wedged_lock_holder_trips_its_budget() {
-        let conn = conn();
+        let conn = pull_conn();
         let (holding_tx, holding_rx) = std::sync::mpsc::channel();
         let (release, gate) = std::sync::mpsc::channel();
         let wedged = db_read(conn.clone(), Duration::from_millis(25), move |_| {
@@ -894,13 +888,13 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let conn = conn();
+            let conn = pull_conn();
             let (holding_tx, holding_rx) = std::sync::mpsc::channel();
             let (release, gate) = std::sync::mpsc::channel();
             let wedged = tokio::task::spawn_blocking({
                 let conn = conn.clone();
                 move || {
-                    let _held = conn.blocking_lock();
+                    let _held = conn.lock();
                     holding_tx.send(()).unwrap();
                     let _ = gate.recv_timeout(Duration::from_secs(5));
                 }
@@ -1006,7 +1000,7 @@ mod tests {
 
     /// Flushes `state`'s queued bumps on its pull connection; how many it wrote.
     async fn flush(state: &AppState) -> usize {
-        let mut conn = state.db().unwrap().pull.lock().await;
+        let mut conn = state.db().unwrap().pull.lock();
         state.bumps.flush(&mut conn, unix_now()).unwrap()
     }
 
@@ -1123,7 +1117,7 @@ mod tests {
     /// connection must keep serving.
     #[tokio::test]
     async fn a_panicked_read_does_not_break_later_reads() {
-        let conn = conn();
+        let conn = pull_conn();
         let panicked = db_read(
             conn.clone(),
             Duration::from_secs(5),
@@ -1154,7 +1148,7 @@ mod tests {
     async fn state_with_db(pull: rusqlite::Connection) -> Arc<AppState> {
         let state = state().await;
         let db = Db {
-            pull: wrap(pull),
+            pull: wrap_pull(pull),
             bump: conn(),
             browse: conn(),
         };
@@ -1252,7 +1246,7 @@ mod tests {
         let browse_conn = db::open(":memory:", true).unwrap();
         db::migrate(&browse_conn).unwrap();
         let db = Db {
-            pull: conn(),
+            pull: pull_conn(),
             bump: conn(),
             browse: wrap(browse_conn),
         };

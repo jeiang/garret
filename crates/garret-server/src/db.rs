@@ -39,6 +39,51 @@ pub struct Object {
     pub pushed_by: Option<String>,
 }
 
+/// Runs `f` with `conn` locked on the blocking pool, not an async worker:
+/// SQLite can wait seconds on another writer's lock, and that must park a
+/// blocking thread. The wait for the lock is recorded under `which` as
+/// [`crate::metrics::DB_LOCK_WAIT_SECONDS`] and, when `traced`, on a `db.call`
+/// span entered on that thread as a child of the caller's (a loop running one
+/// query per item passes `false`, or its trace drowns in them). A call still
+/// queued for the lock at `deadline` fails without running.
+pub(crate) async fn run_locked<T, F>(
+    conn: &std::sync::Arc<parking_lot::Mutex<Connection>>,
+    which: &'static str,
+    traced: bool,
+    deadline: Option<std::time::Instant>,
+    f: F,
+) -> Result<T>
+where
+    F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    let span = traced.then(|| {
+        tracing::debug_span!(
+            "db.call",
+            db.conn = which,
+            db.lock_wait_ms = tracing::field::Empty,
+        )
+    });
+    let conn = conn.clone();
+    tokio::task::spawn_blocking(move || {
+        let _entered = span.as_ref().map(tracing::Span::enter);
+        let waited = std::time::Instant::now();
+        let mut conn = conn.lock();
+        let waited = waited.elapsed();
+        metrics::histogram!(crate::metrics::DB_LOCK_WAIT_SECONDS, "conn" => which).record(waited);
+        if let Some(span) = &span {
+            span.record("db.lock_wait_ms", waited.as_millis() as u64);
+        }
+        anyhow::ensure!(
+            deadline.is_none_or(|deadline| std::time::Instant::now() <= deadline),
+            "{which} database call abandoned: its budget elapsed while it queued"
+        );
+        f(&mut conn)
+    })
+    .await
+    .with_context(|| format!("{which} database task failed"))?
+}
+
 /// Records `garret_db_query_duration_seconds{query=...}` when dropped, so
 /// every return path of a statement family is timed, errors included.
 struct QueryTimer {
@@ -563,14 +608,6 @@ pub fn update_sigs(conn: &Connection, hash: &str, sigs: &[String]) -> Result<()>
         params![hash, serde_json::to_string(sigs)?],
     )?;
     Ok(())
-}
-
-/// Every object key, for the orphan sweep to diff the bucket against.
-pub fn all_hashes(conn: &Connection) -> Result<std::collections::HashSet<String>> {
-    let mut stmt = conn.prepare("SELECT store_path_hash FROM objects")?;
-    Ok(stmt
-        .query_map([], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?)
 }
 
 /// The columns of one object row that listings act on, without the narinfo

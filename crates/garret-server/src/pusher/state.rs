@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use crate::{
     auth::Authenticator,
+    db,
     inflight::InFlight,
     narinfo::SigningKeyFile,
     storage::{Storage, UploadLimits},
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 
@@ -33,60 +34,23 @@ pub(crate) struct AppState {
     pub gc: Option<Arc<gc::Gc>>,
 }
 
-/// Runs a blocking database call on the blocking pool, holding the
-/// connection lock only inside it. SQLite can wait seconds on another
-/// writer's lock; that must park a blocking thread, not a Tokio worker.
+/// Runs a database call on the Pusher's connection; see [`db::run_locked`].
 pub(crate) async fn db_run<T, F>(conn: &Arc<Mutex<rusqlite::Connection>>, f: F) -> Result<T>
 where
     F: FnOnce(&mut rusqlite::Connection) -> Result<T> + Send + 'static,
     T: Send + 'static,
 {
-    // A blocking thread does not inherit the async caller's span, so the
-    // `db.call` span is created here (a child of the request) and entered
-    // there. The lock wait is recorded on it: it is the part of a database
-    // call the query itself does not explain.
-    let span = tracing::debug_span!(
-        "db.call",
-        db.conn = "pusher",
-        db.lock_wait_ms = tracing::field::Empty,
-    );
-    run_blocking(conn, f, Some(span)).await
+    db::run_locked(conn, "pusher", true, None, f).await
 }
 
 /// [`db_run`] without a span of its own, for a loop that runs one query per
-/// candidate (GC eviction): a span each would bury the trace in them.
+/// candidate (GC eviction).
 pub(crate) async fn db_run_quiet<T, F>(conn: &Arc<Mutex<rusqlite::Connection>>, f: F) -> Result<T>
 where
     F: FnOnce(&mut rusqlite::Connection) -> Result<T> + Send + 'static,
     T: Send + 'static,
 {
-    run_blocking(conn, f, None).await
-}
-
-async fn run_blocking<T, F>(
-    conn: &Arc<Mutex<rusqlite::Connection>>,
-    f: F,
-    span: Option<tracing::Span>,
-) -> Result<T>
-where
-    F: FnOnce(&mut rusqlite::Connection) -> Result<T> + Send + 'static,
-    T: Send + 'static,
-{
-    let conn = conn.clone();
-    tokio::task::spawn_blocking(move || {
-        let _entered = span.as_ref().map(tracing::Span::enter);
-        let waited = std::time::Instant::now();
-        let mut conn = conn.lock();
-        let waited = waited.elapsed();
-        metrics::histogram!(crate::metrics::DB_LOCK_WAIT_SECONDS, "conn" => "pusher")
-            .record(waited);
-        if let Some(span) = &span {
-            span.record("db.lock_wait_ms", waited.as_millis() as u64);
-        }
-        f(&mut conn)
-    })
-    .await
-    .context("database task failed")?
+    db::run_locked(conn, "pusher", false, None, f).await
 }
 
 #[cfg(test)]
