@@ -7,7 +7,7 @@ pub mod wire;
 
 use serde::{Deserialize, Serialize};
 
-/// The JSON metadata that prefixes an uploaded NAR (spec 01-push-protocol).
+/// The JSON metadata that prefixes an uploaded NAR.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Preamble {
     /// Full `/nix/store/<hash>-<name>` path of the object being pushed.
@@ -147,7 +147,7 @@ pub fn human_bytes(bytes: i64) -> String {
 }
 
 /// Seconds a Negotiation protects the paths it reported present: neither GC
-/// nor prune removes an object pushed more recently (spec 05). The client
+/// nor prune removes an object pushed more recently. The client
 /// relies on those paths until its push finishes, and their debounced
 /// `pushed_at` is at most an hour behind that Negotiation, which leaves a
 /// push up to 23 hours long room to finish against a complete closure.

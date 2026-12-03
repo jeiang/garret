@@ -41,9 +41,9 @@ pub struct Storage {
 /// Bounds every upload's memory. The shared semaphore counts bytes in
 /// fixed-size units, and a buffer holds the units covering its capacity, so
 /// the sum of all upload buffers never exceeds `max_in_flight_bytes` while a
-/// small NAR costs a few units instead of a whole part (spec 03).
+/// small NAR costs a few units instead of a whole part.
 pub struct UploadLimits {
-    /// Bytes per part; also the single-`PutObject` threshold (spec 03).
+    /// Bytes per part; also the single-`PutObject` threshold.
     pub part_size: usize,
     /// Concurrent part uploads per NAR.
     pub max_parts_in_flight: usize,
@@ -182,7 +182,7 @@ fn error_kind<E>(e: &SdkError<E>) -> &'static str {
 }
 
 /// The blob key for an object: flat `nar/<hash>.nar.zst`, derivable from the
-/// DB row and vice versa (spec 03).
+/// DB row and vice versa.
 pub fn key_for(store_path_hash: &str) -> String {
     format!("nar/{store_path_hash}.nar.zst")
 }
@@ -544,7 +544,7 @@ fn checksum_crc32(chunks: &[Bytes]) -> String {
 
 /// The upload body as consumed so far. It owns the read cursor (an overshoot
 /// `carry` left by a split chunk), the running hash and the byte count, so
-/// FileHash and FileSize (spec 03) always describe the same bytes: exactly
+/// FileHash and FileSize always describe the same bytes: exactly
 /// those appended to a part.
 struct BodyReader<S> {
     body: S,
@@ -687,7 +687,7 @@ impl Storage {
         // The overall deadline covers the SDK's retries; the optional attempt
         // deadline bounds each try, so a hung attempt leaves time for a retry
         // inside the overall one. UploadPart is never retried by the SDK (see
-        // `upload_part`): re-uploading a part is forbidden on S4 (spec 03), so
+        // `upload_part`): re-uploading a part is forbidden on S4, so
         // it fails once and the caller aborts the multipart.
         let mut timeouts = aws_sdk_s3::config::timeout::TimeoutConfig::builder()
             .operation_timeout(Duration::from_secs(cfg.operation_timeout_secs));
@@ -728,7 +728,7 @@ impl Storage {
         Ok(())
     }
 
-    /// Streams a body to S3, hashing the bytes as they pass (spec 03-storage).
+    /// Streams a body to S3, hashing the bytes as they pass.
     /// Returns the sha256 of exactly what was stored, and its length.
     ///
     /// One part is held at a time — as the request body's own chunks, never a
@@ -949,7 +949,7 @@ impl Storage {
             let started = Instant::now();
             // The SDK would otherwise checksum a streaming body in a trailer,
             // which switches the request to aws-chunked encoding; a checksum
-            // header is what the store expects and what spec 03 promises.
+            // header is what the store expects.
             let crc32 = checksum_crc32(&body.chunks);
             // SigV4 payload signing hashes the whole body, so that mode keeps
             // the contiguous copy; the default path streams the chunks as
@@ -970,7 +970,7 @@ impl Storage {
                 .checksum_crc32(crc32)
                 .customize()
                 // S4 forbids re-uploading a part, so the SDK must not retry
-                // one: the caller aborts the whole multipart (spec 03-storage).
+                // one: the caller aborts the whole multipart.
                 .config_override(aws_sdk_s3::config::Config::builder().retry_config(
                     aws_sdk_s3::config::retry::RetryConfig::standard().with_max_attempts(1),
                 ));
@@ -1013,7 +1013,7 @@ impl Storage {
     /// A 200 can still report per-key failures. Each one is logged and
     /// counted, and once every batch has been tried the call fails: the rows
     /// are already gone, so a blob that stayed must not pass for a deleted
-    /// one (spec 05). A key reported as already absent (`NoSuchKey`, which
+    /// one. A key reported as already absent (`NoSuchKey`, which
     /// some S3 implementations list under `Errors` where S3 lists it as
     /// deleted) is not a failure — absent is what the caller asked for.
     #[tracing::instrument(name = "s3.delete", level = "debug", skip_all, fields(blobs = keys.len()))]
@@ -1062,7 +1062,7 @@ impl Storage {
     }
 
     /// Aborts multipart uploads older than `grace` that no live upload owns.
-    /// Consulting the in-flight set is why GC lives inside the Pusher (spec 05).
+    /// Consulting the in-flight set is why GC lives inside the Pusher.
     /// Paginated, like [`Storage::list_blobs`]: one listing returns at most
     /// 1,000 uploads.
     #[tracing::instrument(name = "s3.abort_stale_multiparts", level = "debug", skip_all)]
@@ -1122,7 +1122,7 @@ impl Storage {
         Ok(aborted)
     }
 
-    /// The Puller redirects here instead of proxying bytes (ADR-0005).
+    /// The Puller redirects here instead of proxying bytes.
     #[tracing::instrument(name = "s3.presign", level = "debug", skip_all, fields(s3.key = key))]
     pub async fn presigned_get(&self, key: &str, ttl: Duration) -> Result<String> {
         let req = self
@@ -1732,7 +1732,7 @@ mod tests {
         assert_eq!(limits.in_flight_bytes(), 0);
     }
 
-    /// FileHash and FileSize (spec 03) describe exactly the stored bytes when
+    /// FileHash and FileSize describe exactly the stored bytes when
     /// chunks straddle the first part, later part boundaries and the hint,
     /// and when one chunk spans several parts.
     #[tokio::test]

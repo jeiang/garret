@@ -9,9 +9,9 @@ ranges at startup.
 
 | Module | Runs |
 |---|---|
-| `services.garret-pusher` | The Pusher, and puts `garret-admin` on the system `PATH` |
-| `services.garret-puller` | The Puller; requires the Pusher's module |
-| `services.garret-watcher` | The store watcher, and wires `post-build-hook` to it |
+| `services.garret.pusher` | The Pusher, and puts `garret-admin` on the system `PATH` |
+| `services.garret.puller` | The Puller; requires the Pusher's module |
+| `services.garret.watcher` | The store watcher, and wires `post-build-hook` to it |
 
 The Puller has no database path, store directory or bucket options of its own:
 it serves the Pusher's database and bucket on the same host, so it takes them

@@ -1,4 +1,4 @@
-//! Browse queries behind the Puller's `/api/v1` routes (spec 07-browse-api).
+//! Browse queries behind the Puller's `/api/v1` routes.
 //! Served entirely by indices: name, creation order, PK, and the reverse-ref
 //! index.
 
@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::db;
 
-/// Levels below the root the Puller's tree expands (spec 07).
+/// Levels below the root the Puller's tree expands.
 pub const TREE_DEPTH: usize = 64;
 
 /// The columns every [`Summary`] query selects, from `objects o`, in
@@ -170,7 +170,7 @@ pub fn object(conn: &Connection, hash: &str) -> Result<Option<ObjectDetail>> {
 
 /// Dependency tree: first occurrence expands, repeats truncate,
 /// self-references are skipped, references missing from the cache are shown
-/// but marked (spec 07).
+/// but marked.
 pub fn tree(conn: &Connection, hash: &str, depth_limit: usize) -> Result<Option<TreeNode>> {
     let Some(name) = name_of(conn, hash)? else {
         return Ok(None);

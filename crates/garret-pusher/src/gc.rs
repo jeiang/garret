@@ -1,4 +1,4 @@
-//! Quota + LRU garbage collection, root-first and closure-safe (spec 05-gc).
+//! Quota + LRU garbage collection, root-first and closure-safe.
 //! Runs inside the Pusher: single-writer discipline holds, and the orphan
 //! sweep can consult in-memory in-flight upload state.
 
@@ -28,7 +28,7 @@ use crate::{
 /// dependencies, which the next query then surfaces.
 const BATCH: usize = 500;
 
-/// How often the orphan sweep runs after the startup one (spec 05: weekly).
+/// How often the orphan sweep runs after the startup one (weekly).
 const SWEEP_INTERVAL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 pub struct Gc {
@@ -79,7 +79,7 @@ impl Gc {
         Duration::from_secs(self.cfg.orphan_grace_secs)
     }
 
-    /// The GC schedule (spec 05): an orphan sweep at startup and then every
+    /// The GC schedule: an orphan sweep at startup and then every
     /// [`SWEEP_INTERVAL`], and a tick every `interval_secs`. A failed sweep
     /// is retried on the next tick.
     pub async fn run_forever(self: Arc<Self>) {
@@ -102,7 +102,7 @@ impl Gc {
     }
 
     /// Every tick is a cheap counter check; eviction only happens past the
-    /// high watermark (spec 05). A check that finds nothing to evict is a
+    /// high watermark. A check that finds nothing to evict is a
     /// successful run too: the timestamp says GC is alive, not that it evicted.
     async fn tick(&self) -> Result<()> {
         let usage = counted(
@@ -210,7 +210,7 @@ impl Gc {
         Ok(result)
     }
 
-    /// Deletes blobs with no row and aborts stale multiparts (spec 05). Both
+    /// Deletes blobs with no row and aborts stale multiparts. Both
     /// are only touched past `orphan_grace`, so an upload in progress — whose
     /// row is written only after the blob completes — is never swept away.
     async fn sweep_orphans(&self) -> Result<usize> {
@@ -255,7 +255,7 @@ impl Gc {
             }
 
             // Each orphan is claimed from a final row check until its blob
-            // delete returns (spec 05). A path claimed elsewhere is skipped,
+            // delete returns. A path claimed elsewhere is skipped,
             // and one whose row landed since the merge read it is no orphan.
             let in_flight = self.in_flight.clone();
             let claims = db_run(&self.conn, move |conn| {
@@ -293,7 +293,7 @@ impl Gc {
     }
 }
 
-/// Counts a failed pass or sweep (spec 08): the timer loop only logs them,
+/// Counts a failed pass or sweep: the timer loop only logs them,
 /// and a log line is nothing an alert can watch.
 fn counted<T>(phase: &'static str, result: Result<T>) -> Result<T> {
     if result.is_err() {

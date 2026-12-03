@@ -1,10 +1,10 @@
-# NixOS module for the Puller (spec 10-packaging).
+# NixOS module for the Puller.
 self: { config, lib, pkgs, ... }:
 
 let
   cfg = config.services.garret.puller;
-  # The database, store directory and bucket are the Pusher's on this host
-  # (ADR-0001, ADR-0009); the Puller takes them rather than repeating them.
+  # The database, store directory and bucket are the Pusher's on this host;
+  # the Puller takes them rather than repeating them.
   pusher = config.services.garret.pusher;
   inherit (lib) mkEnableOption mkOption mkIf types;
 
@@ -168,8 +168,8 @@ in
       serviceConfig = common.daemonServiceConfig // {
         ExecStart = "${cfg.package}/bin/garret-puller ${configFile}";
         EnvironmentFile = cfg.s3.credentialsFile;
-        # Its own user, in group `garret` only to share the database
-        # (ADR-0009): the signing keys and the admin socket are owner-only, so
+        # Its own user, in group `garret` only to share the database:
+        # the signing keys and the admin socket are owner-only, so
         # the public-facing process can reach neither. No StateDirectory: the
         # directory is the Pusher's, and systemd would chown it to this user.
         User = "garret-puller";

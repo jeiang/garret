@@ -1,5 +1,5 @@
 //! The HTTP contract between the Pusher/Puller and their clients: routes,
-//! response bodies and the substituter's file names (specs 01, 06, 07).
+//! response bodies and the substituter's file names.
 
 use serde::{Deserialize, Serialize};
 
@@ -24,9 +24,9 @@ pub const NIX_CACHE_INFO: &str = "/nix-cache-info";
 /// Puller: a NAR named by [`nar_url`], parsed back by [`nar_file_hash`].
 pub const NAR_FILE: &str = "/nar/{file}";
 
-/// Page size when a listing names none (spec 07).
+/// Page size when a listing names none.
 pub const DEFAULT_LIMIT: usize = 50;
-/// Largest page a listing returns; larger requests are clamped to it (spec 07).
+/// Largest page a listing returns; larger requests are clamped to it.
 pub const MAX_LIMIT: usize = 500;
 
 /// A parameterised route with `hash` filled in.
@@ -58,7 +58,7 @@ pub fn nar_file_hash(file: &str) -> Option<&str> {
     file.strip_suffix(NAR_SUFFIX)
 }
 
-/// The Pusher's answer to a successful upload `PUT` (spec 01).
+/// The Pusher's answer to a successful upload `PUT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "kebab-case")]
 pub enum UploadAck {
@@ -70,9 +70,8 @@ pub enum UploadAck {
     InProgress,
 }
 
-/// The Pusher's anonymous discovery document (spec 06): everything
+/// The Pusher's anonymous discovery document: everything
 /// `garret login` needs to write a whole client config from one URL.
-/// Fields are in the order the document has always been serialised.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Discovery {
     /// Absent when no issuer sets a `client_id`, in which case the device flow
@@ -115,8 +114,7 @@ pub struct Summary {
 }
 
 /// One object's detail, as [`OBJECT`] reports it: the narinfo fields plus
-/// who pushed it. Fields are in the order the document has always been
-/// serialised.
+/// who pushed it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectDetail {
     /// Store path hash — the object key.
@@ -161,7 +159,7 @@ pub struct TreeNode {
     pub hash: String,
     /// Reference basename for children; the object's `name` at the root.
     pub name: String,
-    /// Absent from the cache: shown, but marked (spec 07).
+    /// Absent from the cache: shown, but marked.
     pub missing: bool,
     /// Already expanded elsewhere in this tree; children are omitted.
     pub truncated: bool,

@@ -1,4 +1,4 @@
-//! Client config: TOML with env/flag overrides (spec 06-client).
+//! Client config: TOML with env/flag overrides.
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -97,7 +97,7 @@ fn upstream_keys() -> Vec<String> {
 /// default so both ends agree with zero configuration.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/garret/watch.sock";
 
-/// Which issuer to get tokens from, and what to ask it for (spec 04-auth).
+/// Which issuer to get tokens from, and what to ask it for.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Oidc {
@@ -232,7 +232,7 @@ impl Config {
     }
 }
 
-/// Which credential a config uses, first match wins (spec 06).
+/// Which credential a config uses, first match wins.
 #[derive(Debug)]
 pub enum CredentialKind<'a> {
     /// `oidc.client_secret_file`: the client_credentials grant.
@@ -339,7 +339,7 @@ pub fn write(path: &std::path::Path, contents: &str) -> Result<()> {
 
 /// Creates `dir` and any missing parents mode 0700. `~/.config/garret/` holds
 /// the refresh token beside the config, and `login` writes the config first,
-/// so whichever write comes first must create it private (spec 04-auth). An
+/// so whichever write comes first must create it private. An
 /// existing directory is left as it is.
 pub fn create_private_dir(dir: &std::path::Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;

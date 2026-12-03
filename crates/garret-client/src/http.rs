@@ -6,8 +6,7 @@
 use anyhow::{Result, bail};
 use serde::Deserialize;
 
-/// A client builder whose requests carry `User-Agent: garret/<version>`
-/// (spec 06).
+/// A client builder whose requests carry `User-Agent: garret/<version>`.
 pub fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder().user_agent(concat!("garret/", env!("CARGO_PKG_VERSION")))
 }

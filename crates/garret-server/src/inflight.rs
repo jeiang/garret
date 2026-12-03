@@ -1,5 +1,5 @@
 //! Which objects are being uploaded or deleted right now. This lives in memory
-//! and never in the DB (spec 02-database): a crash leaves no half-written
+//! and never in the DB: a crash leaves no half-written
 //! rows, and the GC orphan sweep consults it to avoid aborting a live multipart.
 
 use std::{
@@ -81,7 +81,7 @@ pub struct Claim {
     hash: String,
 }
 
-/// Refuses new upload claims while it lives (spec 05-gc). Guards nest: the
+/// Refuses new upload claims while it lives. Guards nest: the
 /// gate reopens only when the last one drops, however `fsck` returns.
 pub struct QuiesceGuard(InFlight);
 

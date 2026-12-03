@@ -1,4 +1,4 @@
-//! Server-side NarHash/NarSize verification (ADR-0010). The compressed NAR
+//! Server-side NarHash/NarSize verification. The compressed NAR
 //! is decompressed and hashed as it streams past on its way to S3 — never
 //! buffered, never altered — so a push whose NAR does not match its
 //! preamble is refused before anything is stored or signed.
@@ -19,12 +19,11 @@ use zstd::stream::raw::{DParameter, Decoder, InBuffer, Operation, OutBuffer};
 
 /// Largest zstd window accepted: 8 MiB, what level 19 (the highest level
 /// short of `--ultra`) uses. The decoder holds one window per upload, so
-/// this keeps that memory bounded (spec 01).
+/// this keeps that memory bounded.
 const WINDOW_LOG_MAX: u32 = 23;
 
 /// Slack over zstd's worst-case compressed size for the claimed NarSize:
-/// room for a few skippable or empty frames, never for a bulk padding stream
-/// (ADR-0010).
+/// room for a few skippable or empty frames, never for a bulk padding stream.
 const COMPRESSED_SLACK: usize = 64 * 1024;
 
 /// The most compressed bytes an honest push of a `claimed_size`-byte NAR can

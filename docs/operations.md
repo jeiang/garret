@@ -160,9 +160,12 @@ burst of hits on one object is one write, flushed in a batch every few seconds.
 
 ## Monitoring
 
-The Pusher exposes metrics on port 9091 and the Puller on 9092, each with
-`/metrics`, `/healthz`, `/ready` and `/ready/deep`. The public listener never
-exposes metrics.
+The Pusher exposes metrics on port 9091 and the Puller on 9092, each serving
+`/metrics` and `/healthz` (always 200 while the process is up). The public
+listeners never expose metrics.
+
+The Puller's public listener also serves two readiness probes; the Pusher has
+none beyond `/healthz`:
 
 - `/ready` answers 200 once the database is open and 503 before.
 - `/ready/deep` also performs one real read through the path a substituter

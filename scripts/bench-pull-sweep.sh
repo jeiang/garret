@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Stepped-concurrency pull sweep (spec 09 / ticket 28): throwaway versitygw +
-# both services, corpus pushed once, then the pull scenario at c=20/100/300
-# with keep-alive on and off. Reported-only — no baseline, no latency gate;
-# the curve is what a human reads before reopening ticket 26. Heavier than
+# Stepped-concurrency pull sweep: throwaway versitygw + both services, corpus
+# pushed once, then the pull scenario at c=20/100/300 with keep-alive on and
+# off. Reported only — no baseline, no latency gate. Heavier than
 # bench-local's headline pull, which is why it is its own recipe.
 set -euo pipefail
 

@@ -1,4 +1,4 @@
-//! Pusher: accepts NARs over the garret push protocol (spec 01-push-protocol).
+//! Pusher: accepts NARs over the garret push protocol.
 // The instrumented handler futures nest deeply enough that the default
 // layout recursion limit trips on them.
 #![recursion_limit = "256"]
@@ -54,7 +54,7 @@ async fn main() -> Result<()> {
     // path fails startup instead of leaving a half-up Pusher.
     let admin_listener = cfg.admin_socket.as_deref().map(admin::bind).transpose()?;
     // config::load refuses an empty or invalid issuer list, so this cannot
-    // start unauthenticated (spec 04: no auth-disable flag).
+    // start unauthenticated (there is no auth-disable flag).
     let auth = Authenticator::new(cfg.oidc.clone())?;
 
     let conn = db::open(&cfg.db_path, true)?;
@@ -94,7 +94,7 @@ async fn main() -> Result<()> {
     });
 
     // Saturation must be visible before it hurts, so the caps are exported
-    // alongside the gauges that approach them (spec 08).
+    // alongside the gauges that approach them.
     metrics::gauge!("garret_uploads_limit").set(cfg.limits.max_concurrent_uploads as f64);
     metrics::gauge!("garret_in_flight_bytes_limit").set(cfg.limits.max_in_flight_bytes as f64);
     metrics::gauge!("garret_part_slots_limit").set(state.limits.total_slots() as f64);
@@ -201,7 +201,7 @@ const ABORT_BUDGET: Duration = Duration::from_secs(20);
 
 /// Serves until SIGTERM or SIGINT, then stops accepting and lets in-flight
 /// uploads finish for up to [`DRAIN`]. Whatever is still uploading after
-/// that has its multipart aborted, so a restart leaks no parts (spec 03).
+/// that has its multipart aborted, so a restart leaks no parts.
 async fn serve_until_stopped(
     listener: tokio::net::TcpListener,
     app: Router,
@@ -260,7 +260,7 @@ struct Error {
     /// (shed, quiescing, deleting): they come before an upload starts.
     reason: Option<&'static str>,
     /// Sends `Retry-After: 1`, so the client backs off on the server's
-    /// terms (spec 01).
+    /// terms.
     retry_after: bool,
 }
 
@@ -329,7 +329,7 @@ impl From<anyhow::Error> for Error {
     }
 }
 
-/// Largest preamble accepted (spec 01). Real ones are a few KiB of JSON; the
+/// Largest preamble accepted. Real ones are a few KiB of JSON; the
 /// body is buffered whole until the preamble is complete.
 const MAX_PREAMBLE: usize = 1024 * 1024;
 
@@ -437,7 +437,7 @@ async fn upload(
     body: Body,
 ) -> Result<Response, Error> {
     // Checked before anything else: `fsck --repair --quiesce` needs new
-    // pushes rejected outright while it drains and repairs (spec 05-gc).
+    // pushes rejected outright while it drains and repairs.
     // Only a fast path; the claim below is the gate a drain relies on.
     if state.in_flight.is_quiescing() {
         return Err(quiescing());
@@ -450,7 +450,7 @@ async fn upload(
     }
 
     // Idempotency: answered before the body is read, so `Expect: 100-continue`
-    // clients skip the transfer entirely (spec 01).
+    // clients skip the transfer entirely.
     if already_stored(&state, &hash).await? {
         return Ok((StatusCode::OK, Json(UploadAck::Exists)).into_response());
     }
@@ -468,7 +468,7 @@ async fn upload(
     let claim = match state.in_flight.claim(&hash) {
         Ok(claim) => claim,
         // Second pusher for the same path: first writer wins. The loser is
-        // told `in-progress` and asks again later (spec 01) — this upload may
+        // told `in-progress` and asks again later — this upload may
         // yet fail — rather than racing to overwrite an identical blob.
         Err(inflight::Refused::Uploading) => {
             metrics::counter!("garret_upload_skipped_total", "reason" => "in-progress")
@@ -476,7 +476,7 @@ async fn upload(
             return Ok((StatusCode::OK, Json(UploadAck::InProgress)).into_response());
         }
         // GC, `delete` or prune has removed the row and not yet the blob: a
-        // blob uploaded now would go with it (spec 05). By the retry the path
+        // blob uploaded now would go with it. By the retry the path
         // is simply missing.
         Err(inflight::Refused::Deleting) => {
             metrics::counter!("garret_upload_skipped_total", "reason" => "deleting").increment(1);
@@ -492,7 +492,7 @@ async fn upload(
 
     // The row may have landed between the first check and the claim: an
     // upload that finished just before this one released its claim. The
-    // blob is already stored; do not overwrite it (spec 01).
+    // blob is already stored; do not overwrite it.
     if already_stored(&state, &hash).await? {
         return Ok((StatusCode::OK, Json(UploadAck::Exists)).into_response());
     }
@@ -556,12 +556,12 @@ async fn store_upload(
     let leftover = Bytes::from(head);
     let nar = futures::stream::once(async move { Ok::<_, axum::Error>(leftover) }).chain(stream);
     // Checked on the way through against the claimed NarHash/NarSize, so
-    // the key signs only what nix will verify on download (ADR-0010).
+    // the key signs only what nix will verify on download.
     let mut nar = VerifiedNar::new(Box::pin(nar), &object.nar_hash, object.nar_size)
         .context("starting the zstd decoder")?;
 
     // The first buffer reserves only what an honest compressed body can
-    // reach, so a small NAR does not hold a whole part slot (spec 03).
+    // reach, so a small NAR does not hold a whole part slot.
     let stored = state
         .storage
         .put_streaming(
@@ -580,7 +580,7 @@ async fn store_upload(
         .increment(client_wait.as_millis() as u64);
     metrics::counter!("garret_upload_verify_wait_milliseconds_total")
         .increment(verify_wait.as_millis() as u64);
-    // Only an `Accepted` verdict may be signed (ADR-0010). No verdict means
+    // Only an `Accepted` verdict may be signed. No verdict means
     // the stream never reached its end: the store failed, and its error is
     // the cause. A store that succeeded without one is a server bug.
     match nar.into_outcome() {
@@ -597,7 +597,7 @@ async fn store_upload(
     let (digest, file_size) = stored?;
 
     // Server-computed over exactly the bytes stored — what nix checks the
-    // redirected download against (ADR-0005).
+    // redirected download against.
     object.file_hash = sha256_nix32(&digest);
     object.file_size = file_size;
     object.sigs = narinfo::sign(&object, &state.store_dir, &state.keys)?;
@@ -636,7 +636,7 @@ fn take_preamble(buf: &mut Vec<u8>) -> Result<Option<Preamble>, Error> {
 /// each must be what nix itself would produce: the store path is exactly
 /// `{store_dir}/{hash}-{name}` for the URL hash, references and the deriver
 /// are store paths, and `ca` — unsigned, printed raw — is one line, or a
-/// newline would smuggle unsigned lines into the narinfo (spec 01).
+/// newline would smuggle unsigned lines into the narinfo.
 fn build_object(
     hash: &str,
     preamble: &Preamble,
@@ -709,7 +709,7 @@ mod tests {
     /// The quiescing check sits before the idempotency check, the upload
     /// semaphore and the in-flight claim — this exercises it in isolation,
     /// with no upload machinery reached. `Retry-After` keeps the client
-    /// waiting rather than spending retries (spec 01).
+    /// waiting rather than spending retries.
     #[tokio::test]
     async fn quiescing_rejects_a_push_before_anything_else() {
         let state = test_state(open_db()).await;
@@ -729,7 +729,7 @@ mod tests {
     }
 
     /// Past the upload cap the push is shed before its body is read, with a
-    /// Retry-After the client waits out (spec 01 backpressure).
+    /// Retry-After the client waits out (backpressure).
     #[tokio::test]
     async fn a_push_past_the_upload_cap_is_shed_with_retry_after() {
         let state = test_state(open_db()).await;
@@ -1101,7 +1101,7 @@ mod tests {
     }
 
     /// The 401/403 split is `auth::bearer`'s; the Pusher's part is the JSON
-    /// body spec 04 names for the 403.
+    /// body for the 403.
     #[tokio::test]
     async fn a_policy_refusal_answers_the_spec_04_body() {
         use tower::ServiceExt;

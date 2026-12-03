@@ -1,5 +1,5 @@
 //! `garret list` / `garret tree` / `garret pins` — thin clients over the
-//! Puller's browse API (spec 07). Rendering only; every query is the server's
+//! Puller's browse API. Rendering only; every query is the server's
 //! to answer.
 
 use anyhow::{Context, Result};

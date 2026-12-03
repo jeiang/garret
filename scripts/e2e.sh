@@ -136,7 +136,7 @@ code=$(curl -s -o /dev/null -w '%{http_code}' "$pusher_url/metrics")
 echo "  public /metrics -> $code"
 [ "$code" != "200" ] || { echo "metrics leaked onto the public listener"; exit 1; }
 
-say "a NAR that does not match its claimed NarHash is refused (ADR-0010)"
+say "a NAR that does not match its claimed NarHash is refused"
 # A real NAR claimed under another path's NarHash — what a forged push looks
 # like. Multipart-sized, so the refusal must abort the parts already sent.
 head -c 12000000 /dev/urandom > "$root/forged.bin"
@@ -181,7 +181,7 @@ grep -q "^Sig: garret-e2e-1:" "$root/narinfo"
 grep -q "^References: .*$(basename "$leaf")" "$root/narinfo"
 grep -q "^References: .*$(basename "$path")" "$root/narinfo"
 
-say "NAR request redirects (ADR-0005)"
+say "NAR request redirects"
 code=$(curl -s -o /dev/null -w '%{http_code}' "$puller_url/nar/$hash.nar.zst")
 location=$(curl -s -o /dev/null -w '%{redirect_url}' "$puller_url/nar/$hash.nar.zst")
 echo "$code -> ${location%%\?*}?<presigned>"
@@ -227,7 +227,7 @@ diff <(cat "$dest/$path") <(cat "$path")
 diff <(cat "$dest/$leaf") <(cat "$leaf")
 
 say "browse API"
-# Anonymous pull must keep working while browse demands a token (spec 04).
+# Anonymous pull must keep working while browse demands a token.
 code=$(curl -s -o /dev/null -w '%{http_code}' "$puller_url/api/v1/objects")
 echo "  browse without a token -> $code"
 [ "$code" = "401" ] || { echo "browse must require OIDC, got $code"; exit 1; }
@@ -468,7 +468,7 @@ echo "  enqueue woke the watcher; pushed well inside the poll interval"
 echo "  enqueue exits 0 against a dead socket"
 
 say "drain: CI's last step pushes what the watcher has not, and fails loudly"
-# The CI shape (spec 06): watch-store runs through the build, is killed, and
+# The CI shape: watch-store runs through the build, is killed, and
 # `watch-store --drain` pushes the rest. Here the daemon runs against a Pusher
 # that cannot be reached, so its push fails and the path is the drain's.
 sed -e 's/watcher-cursor/drain-cursor/' "$root/client.toml" > "$root/client-drain.toml"
@@ -735,7 +735,7 @@ print('  same seed, same corpus:', a['corpus_bytes'], 'bytes')
 
 say "garbage collection"
 # Pin the small closure's root before the quota squeeze: it and its leaf must
-# ride out eviction while the 12 MB path goes (ticket 22). Set through the
+# ride out eviction while the 12 MB path goes. Set through the
 # still-running Pusher — the restarted one starts evicting on its first tick.
 admin pin release "$hash" | grep -q "pinned release"
 garret pins | tee "$root/pins.out"
@@ -809,8 +809,8 @@ grep -q "quota_bytes = 1000" "$root/pusher-gc.toml"
 "$bin"/garret-pusher "$root/pusher-gc.toml" &
 wait_for pusher "$pusher_url/api/v1/missing-paths"
 
-# Everything here was pushed or negotiated minutes ago, inside the push grace
-# (spec 05): a push may still be relying on it, so GC alarms rather than
+# Everything here was pushed or negotiated minutes ago, inside the push grace:
+# a push may still be relying on it, so GC alarms rather than
 # evicts. Backdated, it is ordinary LRU fodder again.
 admin gc run | tee "$root/gcrun-fresh.out"
 grep -q "evicted 0 object" "$root/gcrun-fresh.out"

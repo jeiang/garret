@@ -1,4 +1,4 @@
-# What the garret modules share (spec 10-packaging): config generation, the
+# What the garret modules share: config generation, the
 # server daemons' systemd settings, and the service users.
 { lib, pkgs }:
 
@@ -41,7 +41,7 @@ in
     Type = "notify";
   };
 
-  # A server daemon's system user, in group `garret` (ADR-0009).
+  # A server daemon's system user, in group `garret`.
   serviceUser = name: {
     users.users.${name} = {
       isSystemUser = true;

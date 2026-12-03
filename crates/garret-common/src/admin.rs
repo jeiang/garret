@@ -1,6 +1,6 @@
 //! The admin protocol: one JSON request per line, one JSON response back.
 //!
-//! Everything that touches the DB goes through the Pusher (spec 10-packaging):
+//! Everything that touches the DB goes through the Pusher:
 //! it owns all writes, so `garret-admin` never opens the database itself.
 //! Line-delimited JSON over an owner-only unix socket keeps both ends free of an
 //! HTTP stack — the socket's file permissions are the whole access story.
@@ -30,7 +30,7 @@ pub enum Request {
         /// Report what would go without deleting anything.
         dry_run: bool,
     },
-    /// Pin an object as a GC-exempt root (ticket 22): its whole closure is
+    /// Pin an object as a GC-exempt root: its whole closure is
     /// protected from eviction while the pin is live. Idempotent — pinning an
     /// existing name replaces it.
     Pin {
@@ -47,7 +47,7 @@ pub enum Request {
         /// The pin's name.
         name: String,
     },
-    /// Audit row ⇔ blob consistency (spec 02/03), and optionally repair it.
+    /// Audit row ⇔ blob consistency, and optionally repair it.
     Fsck {
         /// Compare `file_size` against the S3 object's size for hashes with
         /// both a row and a blob; mismatches are a third finding category.
@@ -56,7 +56,7 @@ pub enum Request {
         repair: Repair,
     },
     /// Delete every closure last pushed before a cutoff, keeping anything a
-    /// newer push or a live pin still needs (spec 05).
+    /// newer push or a live pin still needs.
     Prune {
         /// Unix time; objects last pushed before it are candidates. Must be
         /// at least [`crate::PUSH_GRACE`] ago, so a push in progress keeps its
@@ -66,7 +66,7 @@ pub enum Request {
         dry_run: bool,
     },
     /// Write a consistent copy of the database to `path` while both services
-    /// keep running: the online backup (spec 10-packaging).
+    /// keep running: the online backup.
     Backup {
         /// Absolute destination path, as seen by the Pusher. Must not exist:
         /// a backup never overwrites anything.
@@ -203,7 +203,7 @@ pub struct FsckReport {
 }
 
 impl FsckReport {
-    /// Whether `garret-admin fsck` exits zero (spec 10): no dangling or
+    /// Whether `garret-admin fsck` exits zero: no dangling or
     /// size-mismatched rows and no timed-out quiesce. Orphans alone stay
     /// informational: the orphan sweep owns them on its own schedule.
     pub fn ok(&self) -> bool {
@@ -213,7 +213,7 @@ impl FsckReport {
     }
 }
 
-/// A dangling row: a store path with no matching blob (spec 02).
+/// A dangling row: a store path with no matching blob.
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
 pub struct FsckRow {
     /// 32-character store-path hash.
