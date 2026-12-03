@@ -109,9 +109,10 @@ Retries run on two schedules:
   so a run fails after roughly 15 minutes per `jobs` paths. Sheds never spend
   `max_retries`.
 - An `in-progress` answer means another pusher holds the path. The client waits
-  it out against the same deadline, polling after jittered waits that double
-  from 1 s to 30 s, and does not count the path until the server answers
-  "exists" or takes this upload.
+  it out against the same deadline. After each jittered wait, doubling from
+  1 s to 30 s, it negotiates that one path: if the cache now holds it, the path
+  counts as deduped without uploading again; otherwise it uploads again, and the
+  server either takes the upload or answers `in-progress` once more.
 - `5xx` answers and dropped connections get `max_retries` jittered waits
   doubling from 250 ms. A shed or an `in-progress` wait resets that count, so it
   bounds consecutive faults.
@@ -132,7 +133,9 @@ itself fails, `done` is still reported and the run exits non-zero.
 A failure does not abort the run: every path is attempted and reported, the
 summary is emitted, and only then does the process exit non-zero.
 
-`--dry-run` negotiates, reports what would be uploaded, and stops.
+`--dry-run` negotiates, reports what would be uploaded, and stops. Its
+negotiation only asks: unlike a push's, it does not refresh the push grace of
+the paths the cache holds.
 
 `zstd_level` has no upper bound in the client. A level the server cannot accept
 is rejected with 400 at upload time.
@@ -310,7 +313,7 @@ or `skip` line per check, and exits non-zero if any check failed.
 | `keys` | The configured `public_keys` against the server's. A configured key the server no longer signs with fails; extra server keys pass with a re-login nudge |
 | `auth` | Token acquisition plus the empty negotiation `whoami` also sends, through the same client `push` uses, so the token is not merely present but accepted |
 | `pull` | The Puller's `/nix-cache-info`, then one narinfo probe. A hit and a miss both pass: the question is whether the substituter protocol is served |
-| `path` | Only with a path argument: one negotiation for its hash. Not cached is a `fail`, so the exit code carries the answer for scripts |
+| `path` | Only with a path argument: one negotiation for its hash, which does not refresh its push grace. Not cached is a `fail`, so the exit code carries the answer for scripts |
 
 A check whose prerequisite failed reports `skip` rather than guessing. The
 `keys` check runs for every device-flow config and for any config with a

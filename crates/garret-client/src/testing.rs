@@ -118,6 +118,7 @@ pub fn pusher(endpoint: String) -> (Pusher, Arc<AtomicUsize>) {
         zstd_level: 3,
         max_retries: 0,
         upload_idle: Duration::from_secs(5),
+        trace: std::sync::Mutex::new(1),
     };
     (pusher, mints)
 }

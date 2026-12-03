@@ -1,19 +1,25 @@
-//! Shared server internals: config, DB, S3 storage, narinfo/signing, auth,
-//! browse queries, runtime, metrics, telemetry, in-flight claims.
+//! The garret servers: the Pusher and the Puller, each run by its own binary
+//! in `src/bin`, over the shared config, database, storage, auth, narinfo,
+//! metrics and runtime modules.
+// The instrumented handler futures nest deeply enough that the default
+// layout recursion limit trips on them.
+#![recursion_limit = "256"]
 #![warn(missing_docs)]
 
-pub mod auth;
-pub mod browse;
-pub mod config;
-pub mod db;
-pub mod inflight;
-pub mod metrics;
-pub mod narinfo;
-pub mod runtime;
-pub mod storage;
-pub mod telemetry;
-#[cfg(feature = "test-support")]
-pub mod testing;
+mod auth;
+mod browse;
+mod config;
+mod db;
+mod inflight;
+mod metrics;
+mod narinfo;
+pub mod puller;
+pub mod pusher;
+mod runtime;
+mod storage;
+mod telemetry;
+#[cfg(test)]
+mod testing;
 
 use anyhow::Result;
 
@@ -21,7 +27,7 @@ use anyhow::Result;
 /// unreadable or malformed one — a partial key set would sign with fewer keys
 /// than the rotation plan expects. A key readable by group or other is
 /// refused too: the Puller's user must not be able to read it.
-pub fn load_signing_keys(paths: &[String]) -> Result<Vec<narinfo::SigningKeyFile>> {
+fn load_signing_keys(paths: &[String]) -> Result<Vec<narinfo::SigningKeyFile>> {
     paths
         .iter()
         .map(|p| {

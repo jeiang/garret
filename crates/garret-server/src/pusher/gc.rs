@@ -1,25 +1,25 @@
-//! Quota + LRU garbage collection, root-first and closure-safe.
-//! Runs inside the Pusher: single-writer discipline holds, and the orphan
-//! sweep can consult in-memory in-flight upload state.
+//! Quota + LRU garbage collection, root-first and closure-safe, and the
+//! orphan sweep. Both run inside the Pusher: single-writer discipline holds,
+//! and the sweep can consult in-memory in-flight upload state.
 
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
-use garret_common::unix_now;
-use garret_server::{
+use crate::{
     config::GcConfig,
     db,
     inflight::InFlight,
     storage::{self, Storage},
 };
+use anyhow::Result;
+use garret_common::unix_now;
 use parking_lot::Mutex;
 use rusqlite::Connection;
 use tracing::Instrument as _;
 
-use crate::{
+use crate::pusher::{
     deletion::Deletion,
     state::{db_run, db_run_quiet},
 };
@@ -30,6 +30,9 @@ const BATCH: usize = 500;
 
 /// How often the orphan sweep runs after the startup one (weekly).
 const SWEEP_INTERVAL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// How long after a failed sweep the next attempt starts.
+const SWEEP_RETRY: Duration = Duration::from_secs(5 * 60);
 
 pub struct Gc {
     conn: Arc<Mutex<Connection>>,
@@ -71,29 +74,15 @@ impl Gc {
 
     /// The configured quota, for `garret-admin status`.
     pub fn quota_bytes(&self) -> u64 {
-        self.cfg.quota_bytes
+        self.cfg.quota_bytes.get()
     }
 
-    /// How old a rowless blob must be before it counts as an orphan.
-    pub fn orphan_grace(&self) -> Duration {
-        Duration::from_secs(self.cfg.orphan_grace_secs)
-    }
-
-    /// The GC schedule: an orphan sweep at startup and then every
-    /// [`SWEEP_INTERVAL`], and a tick every `interval_secs`. A failed sweep
-    /// is retried on the next tick.
+    /// The eviction schedule: a tick every `interval_secs`.
     pub async fn run_forever(self: Arc<Self>) {
-        let mut ticker = tokio::time::interval(Duration::from_secs(self.cfg.interval_secs));
-        // A slow pass or a retried sweep must not be followed by a burst of missed ticks.
+        let mut ticker = tokio::time::interval(Duration::from_secs(self.cfg.interval_secs.get()));
+        // A slow pass must not be followed by a burst of missed ticks.
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut last_sweep: Option<Instant> = None;
         loop {
-            if last_sweep.is_none_or(|at| at.elapsed() >= SWEEP_INTERVAL) {
-                match self.sweep_orphans().await {
-                    Ok(_) => last_sweep = Some(Instant::now()),
-                    Err(e) => tracing::error!("orphan sweep failed: {e:#}"),
-                }
-            }
             ticker.tick().await;
             if let Err(e) = self.tick().await {
                 tracing::error!("GC pass failed: {e:#}");
@@ -110,7 +99,7 @@ impl Gc {
             db_run(&self.conn, |conn| db::total_bytes(conn)).await,
         )?;
         metrics::gauge!("garret_gc_usage_bytes").set(usage as f64);
-        metrics::gauge!("garret_gc_quota_bytes").set(self.cfg.quota_bytes as f64);
+        metrics::gauge!("garret_gc_quota_bytes").set(self.cfg.quota_bytes.get() as f64);
         metrics::gauge!("garret_gc_high_watermark_bytes").set(self.cfg.high() as f64);
         metrics::gauge!("garret_gc_low_watermark_bytes").set(self.cfg.low() as f64);
 
@@ -209,17 +198,62 @@ impl Gc {
         );
         Ok(result)
     }
+}
+
+/// The orphan sweep: blobs with no row and stale multipart uploads, deleted
+/// once they are older than the orphan grace. Runs whether or not a quota is
+/// configured.
+pub struct Sweep {
+    conn: Arc<Mutex<Connection>>,
+    storage: Storage,
+    in_flight: InFlight,
+    /// How old a rowless blob or an idle multipart must be to go.
+    grace: Duration,
+    /// How long after a failed sweep the next attempt starts.
+    retry: Duration,
+}
+
+impl Sweep {
+    pub fn new(
+        conn: Arc<Mutex<Connection>>,
+        storage: Storage,
+        in_flight: InFlight,
+        grace: Duration,
+    ) -> Self {
+        Self {
+            conn,
+            storage,
+            in_flight,
+            grace,
+            retry: SWEEP_RETRY,
+        }
+    }
+
+    /// At startup, then every [`SWEEP_INTERVAL`]; a failed sweep is retried
+    /// after [`SWEEP_RETRY`].
+    pub async fn run_forever(self: Arc<Self>) {
+        loop {
+            let wait = match self.run().await {
+                Ok(_) => SWEEP_INTERVAL,
+                Err(e) => {
+                    tracing::error!("orphan sweep failed: {e:#}");
+                    self.retry
+                }
+            };
+            tokio::time::sleep(wait).await;
+        }
+    }
 
     /// Deletes blobs with no row and aborts stale multiparts. Both
     /// are only touched past `orphan_grace`, so an upload in progress — whose
     /// row is written only after the blob completes — is never swept away.
-    async fn sweep_orphans(&self) -> Result<usize> {
+    pub async fn run(&self) -> Result<usize> {
         counted("sweep", self.sweep().await)
     }
 
     #[tracing::instrument(name = "gc.sweep", level = "debug", skip_all)]
     async fn sweep(&self) -> Result<usize> {
-        let grace = self.orphan_grace();
+        let grace = self.grace;
         // Before the orphans are claimed: the abort skips in-flight paths.
         let aborted = self
             .storage
@@ -292,7 +326,6 @@ impl Gc {
         Ok(count)
     }
 }
-
 /// Counts a failed pass or sweep: the timer loop only logs them,
 /// and a log line is nothing an alert can watch.
 fn counted<T>(phase: &'static str, result: Result<T>) -> Result<T> {
@@ -305,9 +338,9 @@ fn counted<T>(phase: &'static str, result: Result<T>) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::testing::open_db;
-    use garret_server::inflight;
-    use garret_server::testing::{S3_DELETED, fake_s3, gc_config, object, unreachable_storage};
+    use crate::inflight;
+    use crate::pusher::state::testing::open_db;
+    use crate::testing::{S3_DELETED, fake_s3, gc_config, object, unreachable_storage};
 
     /// An S3 stand-in that acknowledges every `DeleteObjects`, holding the
     /// first until the returned sender fires: it parks a GC pass between its
@@ -334,10 +367,9 @@ mod tests {
         (storage, held_rx, release_tx)
     }
 
-    /// The process-wide recorder, installed on first use and shared by every
-    /// test in this binary.
-    static METRICS: std::sync::LazyLock<metrics_exporter_prometheus::PrometheusHandle> =
-        std::sync::LazyLock::new(|| garret_server::metrics::install("garret-pusher").unwrap());
+    use crate::testing::METRICS;
+
+    const GRACE: Duration = Duration::from_secs(86400);
 
     fn gc_failures(phase: &str) -> u64 {
         let series = format!("garret_gc_failures_total{{phase=\"{phase}\"}} ");
@@ -362,7 +394,13 @@ mod tests {
 
         // Over quota, so the pass evicts and then fails on the blob delete.
         assert!(gc.run().await.is_err());
-        assert!(gc.sweep_orphans().await.is_err());
+        let sweep = Sweep::new(
+            gc.conn.clone(),
+            unreachable_storage().await,
+            InFlight::new(),
+            GRACE,
+        );
+        assert!(sweep.run().await.is_err());
         assert!(gc_failures("pass") > passes, "failed pass not counted");
         assert!(gc_failures("sweep") > sweeps, "failed sweep not counted");
     }
@@ -375,7 +413,7 @@ mod tests {
         let mut conn = open_db();
         let d = "d".repeat(32);
         db::insert_object(&mut conn, &object(&d).sized(100), 0).unwrap();
-        let reported = db::missing(&mut conn, std::slice::from_ref(&d), unix_now()).unwrap();
+        let reported = db::missing(&mut conn, std::slice::from_ref(&d), Some(unix_now())).unwrap();
         assert!(reported.is_empty(), "d should be reported present");
         let gc = Gc::new(
             Arc::new(Mutex::new(conn)),
@@ -536,14 +574,9 @@ mod tests {
         for hash in [&a, &c, &e] {
             db::insert_object(&mut conn, &object(hash).sized(1), 0).unwrap();
         }
-        let gc = Gc::new(
-            Arc::new(Mutex::new(conn)),
-            storage,
-            InFlight::new(),
-            gc_config(100),
-        );
+        let sweep = Sweep::new(Arc::new(Mutex::new(conn)), storage, InFlight::new(), GRACE);
 
-        assert_eq!(gc.sweep_orphans().await.unwrap(), 2, "orphans are b and d");
+        assert_eq!(sweep.run().await.unwrap(), 2, "orphans are b and d");
         let deletes = deletes.lock();
         assert_eq!(deletes.len(), 1, "one batched delete");
         for orphan in [&b, &d] {
@@ -555,7 +588,7 @@ mod tests {
                 "a known blob was deleted"
             );
         }
-        let conn = gc.conn.lock();
+        let conn = sweep.conn.lock();
         assert!(db::exists(&conn, &e).unwrap(), "a dangling row was deleted");
     }
 
@@ -566,14 +599,14 @@ mod tests {
         let [a, b] = ["a", "b"].map(|c| c.repeat(32));
         let keys = vec![storage::key_for(&b), storage::key_for(&a)];
         let (storage, deletes) = paged_s3(keys, 2).await;
-        let gc = Gc::new(
+        let sweep = Sweep::new(
             Arc::new(Mutex::new(open_db())),
             storage,
             InFlight::new(),
-            gc_config(100),
+            GRACE,
         );
 
-        let err = format!("{:#}", gc.sweep_orphans().await.unwrap_err());
+        let err = format!("{:#}", sweep.run().await.unwrap_err());
         assert!(err.contains("not sorted"), "unexpected error: {err}");
         assert!(
             deletes.lock().is_empty(),
@@ -589,16 +622,16 @@ mod tests {
         let conn = open_db();
         let (storage, held, release) = orphan_s3(&o, || {}).await;
         let in_flight = InFlight::new();
-        let gc = Arc::new(Gc::new(
+        let sweep = Arc::new(Sweep::new(
             Arc::new(Mutex::new(conn)),
             storage,
             in_flight.clone(),
-            gc_config(100),
+            GRACE,
         ));
 
         let sweep = tokio::spawn({
-            let gc = gc.clone();
-            async move { gc.sweep_orphans().await.unwrap() }
+            let sweep = sweep.clone();
+            async move { sweep.run().await.unwrap() }
         });
         held.await.unwrap();
         assert_eq!(
@@ -627,14 +660,14 @@ mod tests {
             }
         })
         .await;
-        let gc = Gc::new(conn, storage, InFlight::new(), gc_config(100));
+        let sweep = Sweep::new(conn, storage, InFlight::new(), GRACE);
 
-        assert_eq!(gc.sweep_orphans().await.unwrap(), 0);
+        assert_eq!(sweep.run().await.unwrap(), 0);
         assert!(held.try_recv().is_err(), "the blob was deleted");
     }
 
     #[tokio::test]
-    async fn a_failed_sweep_is_retried_on_the_next_tick() {
+    async fn a_failed_sweep_is_retried() {
         use axum::response::IntoResponse;
         let lists = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (retried_tx, retried_rx) = tokio::sync::oneshot::channel();
@@ -659,16 +692,15 @@ mod tests {
             }
         }))
         .await;
-        let gc = Arc::new(Gc::new(
+        let mut sweep = Sweep::new(
             Arc::new(Mutex::new(open_db())),
             storage,
             InFlight::new(),
-            gc_config(100),
-        ));
+            GRACE,
+        );
+        sweep.retry = Duration::from_millis(10);
 
-        let timer = tokio::spawn(gc.run_forever());
-        // The first tick fires at once; the next sweep comes right after it,
-        // well before the configured interval.
+        let timer = tokio::spawn(Arc::new(sweep).run_forever());
         tokio::time::timeout(Duration::from_secs(10), retried_rx)
             .await
             .expect("the failed startup sweep was not retried")

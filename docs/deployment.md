@@ -41,7 +41,7 @@ evaluation.
 | `watermarks.high` | number or null | `null` |
 | `watermarks.low` | number or null | `null` |
 | `gcIntervalSeconds` | positive int or null | `null` |
-| `orphanGraceSeconds` | int or null | `null` |
+| `orphanGraceSeconds` | int or null | `null`: one day |
 | `limits.maxConcurrentUploads` | positive int or null | `null` |
 | `limits.maxInFlightBytes` | positive int or null | `null` |
 | `limits.partSize` | positive int or null | `null` |
@@ -230,8 +230,8 @@ same setting lowered its request rate by about 7%.
 ## Scheduled fsck
 
 `fsck.calendar` takes a systemd `OnCalendar` expression and adds
-`garret-fsck.service` and `garret-fsck.timer`. It requires `quotaBytes`, because
-fsck reads the orphan grace from the `[gc]` section.
+`garret-fsck.service` and `garret-fsck.timer`. It requires `adminSocketPath`,
+because fsck runs over the admin socket.
 
 The unit runs `garret-admin fsck` with `fsck.extraArgs` appended verbatim. The
 default is a read-only dry run, but the list is unconstrained:

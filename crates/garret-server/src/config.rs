@@ -1,6 +1,8 @@
 //! TOML config, one file per service. Secrets are paths or env, never inline
 //! in the nix store.
 
+use std::num::{NonZeroU64, NonZeroUsize};
+
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
@@ -27,13 +29,13 @@ pub struct S3Config {
     /// Without it a stalled upstream holds an upload permit and its
     /// in-flight bytes forever. Raise on slow uplinks or with larger parts.
     #[serde(default = "s3_operation_timeout")]
-    pub operation_timeout_secs: u64,
+    pub operation_timeout_secs: NonZeroU64,
     /// Deadline for each attempt inside the overall one. Unset, a
     /// hung attempt uses the whole overall deadline and nothing retries. Set
     /// it above the time to send `part_size` on the slowest uplink and below
     /// `operation_timeout_secs`.
     #[serde(default)]
-    pub operation_attempt_timeout_secs: Option<u64>,
+    pub operation_attempt_timeout_secs: Option<NonZeroU64>,
     /// SigV4-sign upload bodies (a SHA-256 pass over every stored byte).
     /// Off unless set: uploads send `UNSIGNED-PAYLOAD` with a CRC32 checksum
     /// S3 verifies, and the blob's own SHA-256 is the FileHash nix checks
@@ -44,22 +46,19 @@ pub struct S3Config {
 }
 
 impl S3Config {
-    /// Rejects a half-set credential pair and timeouts that never fire or
-    /// leave no room for a retry. The S3 client uses explicit credentials
+    /// Rejects a half-set credential pair and an attempt timeout that leaves
+    /// no room for a retry. The S3 client uses explicit credentials
     /// only when both are present and otherwise falls back to the AWS
     /// default chain, so one alone would be silently ignored.
     pub fn validate(&self) -> Result<()> {
         if self.access_key_id.is_some() != self.secret_access_key.is_some() {
             bail!("s3.access_key_id and s3.secret_access_key must be set together or both omitted");
         }
-        if self.operation_timeout_secs == 0 {
-            bail!("s3.operation_timeout_secs must be at least 1");
-        }
         if let Some(attempt) = self.operation_attempt_timeout_secs
-            && (attempt == 0 || attempt >= self.operation_timeout_secs)
+            && attempt >= self.operation_timeout_secs
         {
             bail!(
-                "s3.operation_attempt_timeout_secs ({attempt}) must be at least 1 and below s3.operation_timeout_secs ({})",
+                "s3.operation_attempt_timeout_secs ({attempt}) must be below s3.operation_timeout_secs ({})",
                 self.operation_timeout_secs
             );
         }
@@ -71,8 +70,8 @@ fn yes() -> bool {
     true
 }
 
-fn s3_operation_timeout() -> u64 {
-    60
+fn s3_operation_timeout() -> NonZeroU64 {
+    NonZeroU64::new(60).unwrap()
 }
 
 fn store_dir() -> String {
@@ -192,30 +191,30 @@ pub const MAX_PART_SIZE: usize = 5 * 1024 * 1024 * 1024;
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
     /// Uploads admitted at once; the rest wait.
-    pub max_concurrent_uploads: usize,
+    pub max_concurrent_uploads: NonZeroUsize,
     /// Global cap on buffered upload bytes across all uploads.
     pub max_in_flight_bytes: u64,
     /// S3 part size, and the single-`PutObject` threshold; within
     /// [`MIN_PART_SIZE`]..=[`MAX_PART_SIZE`].
     pub part_size: usize,
     /// Concurrent part uploads per NAR.
-    pub max_parts_in_flight: usize,
+    pub max_parts_in_flight: NonZeroUsize,
     /// Seconds an upload body may send nothing before the upload is
     /// abandoned. A stalled body holds an upload slot, its
     /// in-flight claim and, mid-NAR, a part slot, so without a bound a few
     /// quiet senders starve every other push. Idle, not total: a slow
     /// sender that keeps moving is fine. Raising it holds upload slots longer.
-    pub body_idle_timeout_secs: u64,
+    pub body_idle_timeout_secs: NonZeroU64,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_concurrent_uploads: 16,
+            max_concurrent_uploads: NonZeroUsize::new(16).unwrap(),
             max_in_flight_bytes: 256 * 1024 * 1024,
             part_size: 16 * 1024 * 1024,
-            max_parts_in_flight: 4,
-            body_idle_timeout_secs: 60,
+            max_parts_in_flight: NonZeroUsize::new(4).unwrap(),
+            body_idle_timeout_secs: NonZeroU64::new(60).unwrap(),
         }
     }
 }
@@ -233,7 +232,7 @@ fn puller_metrics_listen() -> String {
 #[serde(deny_unknown_fields)]
 pub struct GcConfig {
     /// The Quota: the storage budget eviction defends.
-    pub quota_bytes: u64,
+    pub quota_bytes: NonZeroU64,
     /// Fraction of quota at which eviction starts.
     #[serde(default = "high_watermark")]
     pub high_watermark: f64,
@@ -242,22 +241,18 @@ pub struct GcConfig {
     pub low_watermark: f64,
     /// Seconds between GC timer ticks (each tick is a cheap counter check).
     #[serde(default = "gc_interval")]
-    pub interval_secs: u64,
-    /// How long a blob with no row, or an idle multipart, must persist before
-    /// the sweep removes it — long enough that no live upload is caught.
-    #[serde(default = "orphan_grace")]
-    pub orphan_grace_secs: u64,
+    pub interval_secs: NonZeroU64,
 }
 
 impl GcConfig {
     /// Eviction starts here.
     pub fn high(&self) -> i64 {
-        (self.quota_bytes as f64 * self.high_watermark) as i64
+        (self.quota_bytes.get() as f64 * self.high_watermark) as i64
     }
 
     /// And runs until here, so passes are infrequent rather than constant.
     pub fn low(&self) -> i64 {
-        (self.quota_bytes as f64 * self.low_watermark) as i64
+        (self.quota_bytes.get() as f64 * self.low_watermark) as i64
     }
 }
 
@@ -269,25 +264,35 @@ fn low_watermark() -> f64 {
     0.85
 }
 
-fn gc_interval() -> u64 {
-    300
+fn gc_interval() -> NonZeroU64 {
+    NonZeroU64::new(300).unwrap()
 }
 
-fn orphan_grace() -> u64 {
-    24 * 60 * 60
+/// The `[storage]` section: bucket hygiene that runs with or without a quota.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct StorageConfig {
+    /// How long a blob with no row, or an idle multipart, must persist before
+    /// the orphan sweep removes it, and before fsck reports it — long enough
+    /// that no live upload is caught.
+    pub orphan_grace_secs: u64,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            orphan_grace_secs: 24 * 60 * 60,
+        }
+    }
 }
 
 /// The `[telemetry]` section: OpenTelemetry span export over OTLP/HTTP.
-/// Off unless `enabled`, and then the only thing it costs is a
-/// batch exporter task and one span per request or operation — no metrics,
-/// no logs, and nothing at all when the section is absent or disabled.
+/// Present means on, and then the only thing it costs is a batch exporter
+/// task and one span per request or operation — no metrics, no logs, and
+/// nothing at all when the section is absent.
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct TelemetryConfig {
-    /// Export spans to `endpoint`. Off means no exporter, no background task
-    /// and no propagator: the process behaves exactly as it did before.
-    #[serde(default)]
-    pub enabled: bool,
     /// OTLP/HTTP base URL. Spans are posted to `<endpoint>/v1/traces`, the
     /// collector's default receiver. Plain http is fine on a loopback or
     /// link-local collector; use https across a network.
@@ -298,10 +303,9 @@ pub struct TelemetryConfig {
     /// the bare `component` label (`pusher`, `puller`).
     #[serde(default)]
     pub service_name: Option<String>,
-    /// Fraction of new traces sampled, 0.0..=1.0. Children keep their
-    /// parent's sampling decision, so a trace is either whole or absent,
-    /// never half-recorded. Lower it on a busy cache to bound export
-    /// volume.
+    /// Fraction of traces sampled, 0.0..=1.0, decided by trace id: a trace is
+    /// either whole or absent, never half-recorded. Lower it on a busy cache
+    /// to bound export volume.
     #[serde(default = "sample_ratio")]
     pub sample_ratio: f64,
 }
@@ -365,6 +369,9 @@ pub struct PusherConfig {
     pub limits: Limits,
     /// Absent means no quota is enforced and GC never evicts.
     pub gc: Option<GcConfig>,
+    /// Orphan sweep and fsck settings; every field has a default.
+    #[serde(default)]
+    pub storage: StorageConfig,
     /// Unix socket for garret-admin, mode 0600 under the Pusher's user. Absent
     /// means no admin surface.
     pub admin_socket: Option<String>,
@@ -378,8 +385,7 @@ pub struct PusherConfig {
 
 impl ServiceConfig for PusherConfig {
     /// Rejects values that would wedge or silently disable the service
-    /// (a part size S3 refuses, a zero permit count, a watermark that never
-    /// triggers), naming the key so the operator can fix it at startup.
+    /// (a part size S3 refuses, a watermark that never triggers), naming the key so the operator can fix it at startup.
     fn validate(&self) -> Result<()> {
         let l = &self.limits;
         if !(MIN_PART_SIZE..=MAX_PART_SIZE).contains(&l.part_size) {
@@ -397,25 +403,8 @@ impl ServiceConfig for PusherConfig {
                 l.part_size
             );
         }
-        if l.max_concurrent_uploads == 0 {
-            bail!("limits.max_concurrent_uploads must be at least 1");
-        }
-        if l.max_parts_in_flight == 0 {
-            bail!("limits.max_parts_in_flight must be at least 1");
-        }
         self.s3.validate()?;
-        if l.body_idle_timeout_secs == 0 {
-            bail!("limits.body_idle_timeout_secs must be at least 1");
-        }
         if let Some(gc) = &self.gc {
-            // A zero quota puts every Blob over the high watermark, so GC would
-            // evict the whole cache.
-            if gc.quota_bytes == 0 {
-                bail!("gc.quota_bytes must be at least 1 (omit [gc] to disable the quota)");
-            }
-            if gc.interval_secs == 0 {
-                bail!("gc.interval_secs must be at least 1");
-            }
             let in_range = |w: f64| w > 0.0 && w <= 1.0;
             if !in_range(gc.high_watermark) {
                 bail!(
@@ -487,20 +476,20 @@ pub struct PullerConfig {
     pub browse_oidc: Option<IssuerConfig>,
     /// Skip a last-accessed write if the stored value is newer than this.
     #[serde(default = "bump_debounce")]
-    pub bump_debounce_secs: i64,
+    pub bump_debounce_secs: u64,
     /// How long to wait for the Pusher to create the database at boot before
     /// giving up. Until then the Puller serves 503s and `/ready` says so.
     #[serde(default = "db_wait_timeout")]
-    pub db_wait_timeout_secs: u64,
+    pub db_wait_timeout_secs: NonZeroU64,
     /// Budget for a pull-path database read before the request degrades to a
     /// miss. Measured p99 is ~1.6 ms, so a trip means something
     /// is genuinely wrong.
     #[serde(default = "db_read_budget")]
-    pub db_read_budget_ms: u64,
+    pub db_read_budget_ms: NonZeroU64,
     /// Budget for presigning a NAR redirect before the request degrades to a
     /// miss. Measured p99 is ~2.4 ms.
     #[serde(default = "presign_budget")]
-    pub presign_budget_ms: u64,
+    pub presign_budget_ms: NonZeroU64,
     /// OpenTelemetry span export. Absent means no tracing export.
     #[serde(default)]
     pub telemetry: Option<TelemetryConfig>,
@@ -508,8 +497,7 @@ pub struct PullerConfig {
 
 impl ServiceConfig for PullerConfig {
     /// Rejects values that would break every pull (a zero or over-long presign
-    /// lifetime, a zero budget that degrades every request to a miss) naming
-    /// the key, at startup.
+    /// lifetime) naming the key, at startup.
     fn validate(&self) -> Result<()> {
         self.s3.validate()?;
         // 7 days is the SigV4 presigned-URL maximum.
@@ -518,18 +506,6 @@ impl ServiceConfig for PullerConfig {
                 "presign_ttl_secs must be between 1 and 604800, got {}",
                 self.presign_ttl_secs
             );
-        }
-        if self.db_read_budget_ms == 0 {
-            bail!("db_read_budget_ms must be at least 1");
-        }
-        if self.presign_budget_ms == 0 {
-            bail!("presign_budget_ms must be at least 1");
-        }
-        if self.bump_debounce_secs < 0 {
-            bail!("bump_debounce_secs must not be negative");
-        }
-        if self.db_wait_timeout_secs == 0 {
-            bail!("db_wait_timeout_secs must be at least 1");
         }
         if let Some(issuer) = &self.browse_oidc {
             issuer.validate().context("browse_oidc")?;
@@ -553,19 +529,19 @@ impl ServiceConfig for PullerConfig {
     }
 }
 
-fn db_wait_timeout() -> u64 {
-    300
+fn db_wait_timeout() -> NonZeroU64 {
+    NonZeroU64::new(300).unwrap()
 }
 
-fn db_read_budget() -> u64 {
-    250
+fn db_read_budget() -> NonZeroU64 {
+    NonZeroU64::new(250).unwrap()
 }
 
-fn presign_budget() -> u64 {
-    250
+fn presign_budget() -> NonZeroU64 {
+    NonZeroU64::new(250).unwrap()
 }
 
-fn bump_debounce() -> i64 {
+fn bump_debounce() -> u64 {
     24 * 60 * 60
 }
 
@@ -645,23 +621,19 @@ mod validate_tests {
     #[test]
     fn attempt_timeout_must_fit_inside_the_overall_one() {
         let mut c = cfg();
-        c.s3.operation_attempt_timeout_secs = Some(c.s3.operation_timeout_secs - 1);
+        c.s3.operation_attempt_timeout_secs =
+            NonZeroU64::new(c.s3.operation_timeout_secs.get() - 1);
         c.validate().unwrap();
-        rejects(
-            |c| c.s3.operation_attempt_timeout_secs = Some(0),
-            "attempt_timeout",
-        );
         rejects(
             |c| c.s3.operation_attempt_timeout_secs = Some(c.s3.operation_timeout_secs),
             "attempt_timeout",
         );
     }
 
-    /// A zero quota or a watermark outside (0, 1] would evict the whole
-    /// cache or never evict at all.
+    /// A watermark outside (0, 1] would evict the whole cache or never evict
+    /// at all.
     #[test]
-    fn gc_quota_and_watermarks_are_sane() {
-        rejects(|c| c.gc.as_mut().unwrap().quota_bytes = 0, "quota_bytes");
+    fn gc_watermarks_are_sane() {
         rejects(
             |c| c.gc.as_mut().unwrap().high_watermark = 0.0,
             "high_watermark",
@@ -739,8 +711,6 @@ mod validate_tests {
     }
 
     /// A ratio outside 0..=1 would sample nothing or more than everything.
-    /// An absent section — or one with `enabled = false` — is the default and
-    /// must validate unchanged.
     #[test]
     fn telemetry_sample_ratio_is_a_fraction() {
         let with = |ratio: &str| -> PusherConfig {
@@ -754,7 +724,6 @@ mod validate_tests {
                 issuer = "https://i"
                 audience = "a"
                 [telemetry]
-                enabled = true
                 sample_ratio = {ratio}
                 "#
             ))
@@ -767,13 +736,6 @@ mod validate_tests {
             let e = with(bad).validate().unwrap_err().to_string();
             assert!(e.contains("sample_ratio"), "{bad}: {e}");
         }
-
-        // Absent, and present but disabled: both are valid and export nothing.
-        let mut c = cfg();
-        assert!(c.telemetry.is_none());
-        c.validate().unwrap();
-        c.telemetry = Some(toml::from_str("enabled = false").unwrap());
-        c.validate().unwrap();
     }
 
     /// The defaults are the collector's OTLP/HTTP receiver and a `garret-`
@@ -781,8 +743,7 @@ mod validate_tests {
     /// export.
     #[test]
     fn telemetry_defaults_point_at_a_local_collector() {
-        let t: TelemetryConfig = toml::from_str("enabled = true").unwrap();
-        assert!(t.enabled);
+        let t: TelemetryConfig = toml::from_str("").unwrap();
         assert_eq!(t.endpoint, "http://127.0.0.1:4318");
         assert_eq!(t.service_name("pusher"), "garret-pusher");
         assert_eq!(t.service_name("puller"), "garret-puller");
@@ -869,8 +830,8 @@ mod puller_validate_tests {
     #[test]
     fn s3_settings_are_validated_for_the_puller_too() {
         rejects(
-            |c| c.s3.operation_timeout_secs = 0,
-            "operation_timeout_secs",
+            |c| c.s3.operation_attempt_timeout_secs = Some(c.s3.operation_timeout_secs),
+            "attempt_timeout",
         );
     }
 
@@ -881,7 +842,7 @@ mod puller_validate_tests {
             "sample_ratio",
         );
         let mut c = cfg();
-        c.telemetry = Some(toml::from_str("enabled = true").unwrap());
+        c.telemetry = Some(toml::from_str("").unwrap());
         c.validate().unwrap();
     }
 

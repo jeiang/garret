@@ -30,6 +30,46 @@ in
   configFile = name: settings: extraSettings:
     toml.generate name (lib.recursiveUpdate (stripNulls settings) extraSettings);
 
+  # The `telemetry` options both servers take; `service` names the default
+  # `service.name`.
+  telemetryOptions = service: {
+    enable = lib.mkEnableOption "OpenTelemetry span export to an OTLP/HTTP collector";
+
+    endpoint = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        OTLP/HTTP base URL; spans are posted to `<endpoint>/v1/traces`.
+        Null: `http://127.0.0.1:4318`, the collector's default receiver.
+      '';
+    };
+
+    serviceName = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "`service.name` on exported spans. Null: `garret-${service}`, the service's own name with a `garret-` prefix.";
+    };
+
+    sampleRatio = lib.mkOption {
+      type = lib.types.nullOr (lib.types.numbers.between 0.0 1.0);
+      default = null;
+      description = ''
+        Fraction of traces sampled, 0.0..=1.0, decided by trace id, so a
+        trace is sampled or not as a whole. Null: 1.0.
+      '';
+    };
+  };
+
+  # The `[telemetry]` section, present only when export is enabled: its
+  # presence is what turns export on.
+  telemetrySettings = telemetry: lib.optionalAttrs telemetry.enable {
+    telemetry = {
+      inherit (telemetry) endpoint;
+      service_name = telemetry.serviceName;
+      sample_ratio = telemetry.sampleRatio;
+    };
+  };
+
   # The sandbox plus what only the server daemons add.
   daemonServiceConfig = import ./sandbox.nix // {
     Restart = "on-failure";

@@ -5,18 +5,26 @@ removing what should not be there, backing it up, and watching it.
 
 ## Quota and garbage collection
 
-Garbage collection is optional. The `[gc]` section is what turns it on: without
-it there is no quota, no eviction and no orphan sweep, the Pusher logs that the
-cache is unbounded and will never evict, and both `garret-admin gc run` and
-`garret-admin fsck` fail with `no [gc] section is configured`.
+Eviction is optional. The `[gc]` section is what turns it on: without it there
+is no quota and no eviction, the Pusher logs that the cache is unbounded and
+will never evict, and `garret-admin gc run` fails with
+`no [gc] section is configured`.
 
 | Key | Default |
 |---|---|
-| `gc.quota_bytes` | required |
+| `gc.quota_bytes` | required, at least 1 |
 | `gc.high_watermark` | 0.95 |
 | `gc.low_watermark` | 0.85 |
 | `gc.interval_secs` | 300 |
-| `gc.orphan_grace_secs` | 86400 |
+
+The orphan sweep runs with or without a quota: at startup and weekly, it
+deletes blobs that have no row and aborts multipart uploads nobody owns, once
+they are older than the orphan grace. A failed sweep is retried after five
+minutes. The grace also decides what `fsck` reports.
+
+| Key | Default |
+|---|---|
+| `storage.orphan_grace_secs` | 86400 |
 
 Eviction starts when usage reaches the high watermark — 95% of the quota by
 default — and stops at the low watermark. Below the high watermark nothing is
@@ -203,7 +211,6 @@ turns it on:
 
 ```toml
 [telemetry]
-enabled = true
 endpoint = "http://127.0.0.1:4318"   # OTLP/HTTP base; spans go to /v1/traces
 service_name = "garret-pusher"        # default: garret-pusher / garret-puller
 sample_ratio = 1.0                    # 0.0..=1.0, default 1.0
@@ -211,19 +218,22 @@ sample_ratio = 1.0                    # 0.0..=1.0, default 1.0
 
 | Key | Default |
 |---|---|
-| `telemetry.enabled` | `false` |
 | `telemetry.endpoint` | `http://127.0.0.1:4318` |
 | `telemetry.service_name` | `garret-pusher` / `garret-puller` |
 | `telemetry.sample_ratio` | `1.0` |
 
-Spans are exported over OTLP/HTTP (protobuf) to any collector. With `enabled`
-unset or `false` there is no exporter, no background task and no propagator:
-the process behaves exactly as it does without the section. Sampling is
-`ParentBased(TraceIdRatioBased)`, so a trace is sampled or not as a whole and a
-caller's decision is never overridden halfway down.
+Spans are exported over OTLP/HTTP (protobuf) to any collector. The section's
+presence is what enables export, so `[telemetry]` with no keys exports to the
+local default; without the section there is no exporter, no background task and
+no propagator. Sampling is `TraceIdRatioBased`: the decision depends on the
+trace id alone, so a trace is sampled or not as a whole, and a caller's own
+sampled flag does not override `sample_ratio`.
 
 A request carrying W3C `traceparent`/`tracestate` headers joins the caller's
-trace, so a push or a pull can be followed from the client into the cache.
+trace. The `garret` client sends one on every request, with one trace per
+`push` run, per watcher batch and per `doctor` run, so a push shows up as one
+trace across its Negotiation and uploads. Nix sends none, so each narinfo or
+NAR request is a trace of its own.
 
 Only garret's own spans are exported. Spans from libraries — hyper, rustls,
 reqwest, h2 and the AWS SDK — are filtered out before they reach the exporter,
