@@ -206,17 +206,12 @@ build_binaries() {
   bin=${GARRET_BIN:-${CARGO_TARGET_DIR:-./target}/$profile}
   say "starting garret"
   if [ -z "${GARRET_BIN:-}" ]; then
-    local crates=()
-    for exe in "$@"; do
-      case "$exe" in
-        garret) crates+=(-p garret-client) ;;
-        *) crates+=(-p "$exe") ;;
-      esac
-    done
+    local bins=()
+    for exe in "$@"; do bins+=(--bin "$exe"); done
     if [ "$profile" = release ]; then
-      cargo build --quiet --release "${crates[@]}"
+      cargo build --quiet --release "${bins[@]}"
     else
-      cargo build --quiet "${crates[@]}"
+      cargo build --quiet "${bins[@]}"
     fi
   fi
   for exe in "$@"; do

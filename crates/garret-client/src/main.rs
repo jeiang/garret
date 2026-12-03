@@ -61,7 +61,7 @@ enum Command {
         paths: Vec<String>,
         /// Concurrent uploads
         #[arg(long, short)]
-        jobs: Option<usize>,
+        jobs: Option<std::num::NonZeroUsize>,
         /// Negotiate and report what would be uploaded, then stop
         #[arg(long)]
         dry_run: bool,
@@ -205,10 +205,8 @@ async fn main() -> Result<()> {
                 anyhow::bail!("nothing to push");
             }
             let mut pusher = push::Pusher::from_config(&cfg, &http)?;
-            // The config's `jobs` is validated on load; the flag only here.
             if let Some(jobs) = jobs {
-                anyhow::ensure!(jobs >= 1, "--jobs must be at least 1");
-                pusher.jobs = jobs;
+                pusher.jobs = jobs.get();
             }
             let upstream_keys: &[String] = match no_upstream_filter {
                 true => &[],

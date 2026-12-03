@@ -339,7 +339,7 @@ impl Watcher {
             cursor_path: cursor_path
                 .unwrap_or_else(|| watch.cursor_path.clone())
                 .into(),
-            poll_interval: Duration::from_secs(watch.poll_interval_secs),
+            poll_interval: Duration::from_secs(watch.poll_interval_secs.get()),
             filters: Filters {
                 upstream_keys: watch
                     .upstream_keys
@@ -348,7 +348,7 @@ impl Watcher {
                 exclude_patterns: watch.exclude_patterns.clone(),
                 own_keys: cfg.public_keys.clone(),
             },
-            max_attempts: watch.max_attempts,
+            max_attempts: watch.max_attempts.get(),
             socket_path: socket_path
                 .unwrap_or_else(|| watch.socket_path.clone())
                 .into(),

@@ -1,7 +1,4 @@
 //! Pusher: accepts NARs over the garret push protocol.
-// The instrumented handler futures nest deeply enough that the default
-// layout recursion limit trips on them.
-#![recursion_limit = "256"]
 
 use std::{sync::Arc, time::Duration};
 
@@ -15,6 +12,14 @@ mod gc;
 mod state;
 mod verify;
 
+use crate::{
+    auth::{self, Authenticator, Rejection, Subject},
+    config::PusherConfig,
+    db::{self, Object},
+    inflight::{self, InFlight},
+    metrics as garret_metrics, narinfo,
+    storage::{self, Storage, UploadLimits},
+};
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
@@ -30,26 +35,20 @@ use garret_common::{
     Preamble, is_store_hash, sha256_nix32, store_basename, unix_now,
     wire::{self, Discovery, Oidc, UploadAck},
 };
-use garret_server::{
-    auth::{self, Authenticator, Rejection, Subject},
-    config::PusherConfig,
-    db::{self, Object},
-    inflight::{self, InFlight},
-    metrics as garret_metrics, narinfo,
-    storage::{self, Storage, UploadLimits},
-};
 use serde_json::json;
 use state::{AppState, db_run};
 use tokio::sync::Semaphore;
 use verify::VerifiedNar;
 
+/// Runs the Pusher with the config file named by the first argument, until
+/// SIGTERM or SIGINT.
 #[tokio::main]
-async fn main() -> Result<()> {
-    let garret_server::runtime::Started {
+pub async fn main() -> Result<()> {
+    let crate::runtime::Started {
         config: cfg,
         listener,
         telemetry,
-    } = garret_server::runtime::start::<PusherConfig>("pusher").await?;
+    } = crate::runtime::start::<PusherConfig>("pusher").await?;
     // Bound before anything serves, like the listeners, so an unusable socket
     // path fails startup instead of leaving a half-up Pusher.
     let admin_listener = cfg.admin_socket.as_deref().map(admin::bind).transpose()?;
@@ -79,23 +78,24 @@ async fn main() -> Result<()> {
         conn,
         db_path: cfg.db_path,
         storage,
-        keys: garret_server::load_signing_keys(&cfg.signing_key_files)?,
+        keys: crate::load_signing_keys(&cfg.signing_key_files)?,
         store_dir: cfg.store_dir,
         auth,
         limits: UploadLimits::new(
             cfg.limits.part_size,
-            cfg.limits.max_parts_in_flight,
+            cfg.limits.max_parts_in_flight.get(),
             cfg.limits.max_in_flight_bytes,
-            Duration::from_secs(cfg.limits.body_idle_timeout_secs),
+            Duration::from_secs(cfg.limits.body_idle_timeout_secs.get()),
         ),
-        uploads: Arc::new(Semaphore::new(cfg.limits.max_concurrent_uploads)),
+        uploads: Arc::new(Semaphore::new(cfg.limits.max_concurrent_uploads.get())),
+        orphan_grace: Duration::from_secs(cfg.storage.orphan_grace_secs),
         in_flight,
         gc,
     });
 
     // Saturation must be visible before it hurts, so the caps are exported
     // alongside the gauges that approach them.
-    metrics::gauge!("garret_uploads_limit").set(cfg.limits.max_concurrent_uploads as f64);
+    metrics::gauge!("garret_uploads_limit").set(cfg.limits.max_concurrent_uploads.get() as f64);
     metrics::gauge!("garret_in_flight_bytes_limit").set(cfg.limits.max_in_flight_bytes as f64);
     metrics::gauge!("garret_part_slots_limit").set(state.limits.total_slots() as f64);
     // Moved by the upload budget from here on; exported before the first
@@ -111,6 +111,15 @@ async fn main() -> Result<()> {
         });
     }
 
+    tokio::spawn(
+        Arc::new(gc::Sweep::new(
+            state.conn.clone(),
+            state.storage.clone(),
+            state.in_flight.clone(),
+            state.orphan_grace,
+        ))
+        .run_forever(),
+    );
     match &state.gc {
         Some(gc) => {
             tokio::spawn(gc.clone().run_forever());
@@ -159,13 +168,13 @@ async fn main() -> Result<()> {
     // and extracts trace context on every request, which is pure cost when
     // nothing exports.
     let app = if telemetry.enabled() {
-        app.layer(middleware::from_fn(garret_server::telemetry::track_http))
+        app.layer(middleware::from_fn(crate::telemetry::track_http))
     } else {
         app
     };
 
     // Every listener is bound and every background task spawned.
-    garret_server::runtime::notify_ready();
+    crate::runtime::notify_ready();
     let served = serve_until_stopped(listener, app, storage).await;
     // Last, once nothing is serving: whatever the batch processor still
     // holds is flushed before the process exits.
@@ -208,8 +217,8 @@ async fn serve_until_stopped(
     storage: Storage,
 ) -> Result<()> {
     let (stop, stopped) = tokio::sync::oneshot::channel();
-    let server = garret_server::runtime::serve(listener, app, async move {
-        garret_server::runtime::stop_signal().await;
+    let server = crate::runtime::serve(listener, app, async move {
+        crate::runtime::stop_signal().await;
         tracing::info!("stopping: draining in-flight uploads for up to {DRAIN:?}");
         let _ = stop.send(());
     });
@@ -700,11 +709,11 @@ fn build_object(
 
 #[cfg(test)]
 mod tests {
-    use garret_server::config::IssuerConfig;
-    use garret_server::testing::unreachable_storage;
+    use crate::config::IssuerConfig;
+    use crate::testing::unreachable_storage;
 
     use super::*;
-    use crate::state::testing::{open_db, test_state};
+    use crate::pusher::state::testing::{open_db, test_state};
 
     /// The quiescing check sits before the idempotency check, the upload
     /// semaphore and the in-flight claim — this exercises it in isolation,
@@ -774,7 +783,7 @@ mod tests {
     async fn a_non_quiescing_push_reaches_the_idempotency_check() {
         let mut conn = open_db();
         let hash = "a".repeat(32);
-        db::insert_object(&mut conn, &garret_server::testing::object(&hash), 0).unwrap();
+        db::insert_object(&mut conn, &crate::testing::object(&hash), 0).unwrap();
         let state = test_state(conn).await;
 
         let response = upload(
@@ -1105,16 +1114,16 @@ mod tests {
     #[tokio::test]
     async fn a_policy_refusal_answers_the_spec_04_body() {
         use tower::ServiceExt;
-        let jwks = garret_server::testing::jwks_file();
+        let jwks = crate::testing::jwks_file();
         let mut state = Arc::into_inner(test_state(open_db()).await).unwrap();
         state.auth = Authenticator::new(vec![IssuerConfig {
             repository_ids: vec!["42".into()],
-            ..garret_server::testing::dev_issuer(jwks.path())
+            ..crate::testing::dev_issuer(jwks.path())
         }])
         .unwrap();
-        let token = garret_server::testing::sign(&format!(
+        let token = crate::testing::sign(&format!(
             r#"{{"iss":"{}","sub":"ci","aud":"garret","exp":4102444800,"repository_id":"99"}}"#,
-            garret_server::testing::DEV_ISSUER
+            crate::testing::DEV_ISSUER
         ));
         let req = Request::post(wire::MISSING_PATHS)
             .header(header::AUTHORIZATION, format!("Bearer {token}"))

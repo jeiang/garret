@@ -1,8 +1,8 @@
-//! Test-only fixtures (feature `test-support`): an RSA key generated once
+//! Test-only fixtures: an RSA key generated once
 //! per test process, its JWKS, a token signer, and an issuer trusting it, so
 //! router tests can send a verified token (no private key is committed);
 //! plus Object rows, S3 stand-ins, a GC config, and self-removing scratch
-//! directories shared by every crate's tests.
+//! directories.
 
 use std::{
     ops::Deref,
@@ -21,6 +21,11 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use crate::config::{GcConfig, IssuerConfig, S3Config};
 use crate::db::Object;
 use crate::storage::Storage;
+
+/// The process-wide Prometheus recorder, installed on first use and shared
+/// by every test that reads the global metrics.
+pub static METRICS: std::sync::LazyLock<metrics_exporter_prometheus::PrometheusHandle> =
+    std::sync::LazyLock::new(|| crate::metrics::install("test").unwrap());
 
 /// The `kid` of the fixture key.
 pub const KID: &str = "test-key";
@@ -150,8 +155,7 @@ impl Object {
     }
 }
 
-/// Quota `quota_bytes` with the default watermarks, interval and orphan
-/// grace.
+/// Quota `quota_bytes` with the default watermarks and interval.
 pub fn gc_config(quota_bytes: u64) -> GcConfig {
     toml::from_str(&format!("quota_bytes = {quota_bytes}")).expect("gc config")
 }
@@ -167,7 +171,7 @@ fn s3_config(endpoint: &str) -> S3Config {
         path_style: true,
         access_key_id: Some("x".into()),
         secret_access_key: Some("x".into()),
-        operation_timeout_secs: 5,
+        operation_timeout_secs: std::num::NonZeroU64::new(5).unwrap(),
         operation_attempt_timeout_secs: None,
         sign_payload: false,
     }
@@ -183,7 +187,7 @@ pub async fn storage_at(endpoint: &str) -> Storage {
 /// fails with connection refused within a second.
 pub async fn unreachable_storage() -> Storage {
     Storage::new(&S3Config {
-        operation_timeout_secs: 1,
+        operation_timeout_secs: std::num::NonZeroU64::new(1).unwrap(),
         ..s3_config("http://127.0.0.1:1")
     })
     .await

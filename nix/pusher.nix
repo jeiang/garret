@@ -30,22 +30,13 @@ let
       body_idle_timeout_secs = cfg.limits.bodyIdleTimeoutSeconds;
     };
     oidc = cfg.oidc;
-    telemetry = {
-      enabled = cfg.telemetry.enable;
-    } // lib.optionalAttrs (cfg.telemetry.endpoint != null) {
-      endpoint = cfg.telemetry.endpoint;
-    } // lib.optionalAttrs (cfg.telemetry.serviceName != null) {
-      service_name = cfg.telemetry.serviceName;
-    } // lib.optionalAttrs (cfg.telemetry.sampleRatio != null) {
-      sample_ratio = cfg.telemetry.sampleRatio;
-    };
-  } // lib.optionalAttrs (cfg.quotaBytes != null) {
+    storage.orphan_grace_secs = cfg.orphanGraceSeconds;
+  } // common.telemetrySettings cfg.telemetry // lib.optionalAttrs (cfg.quotaBytes != null) {
     gc = {
       quota_bytes = cfg.quotaBytes;
       high_watermark = cfg.watermarks.high;
       low_watermark = cfg.watermarks.low;
       interval_secs = cfg.gcIntervalSeconds;
-      orphan_grace_secs = cfg.orphanGraceSeconds;
     };
   };
 
@@ -174,7 +165,7 @@ in
     orphanGraceSeconds = mkOption {
       type = types.nullOr types.ints.unsigned;
       default = null;
-      description = "How long a Blob with no row, or an idle multipart upload, is kept before the orphan sweep deletes it. Applies only when quotaBytes is set: GC, including the orphan sweep, runs only with a quota.";
+      description = "How long a Blob with no row, or an idle multipart upload, is kept before the orphan sweep deletes it, and before fsck reports it. Null: one day.";
     };
 
     limits = {
@@ -185,34 +176,7 @@ in
       bodyIdleTimeoutSeconds = mkOption { type = types.nullOr types.ints.positive; default = null; description = "Seconds an upload body may send nothing before it is abandoned."; };
     };
 
-    telemetry = {
-      enable = mkEnableOption "OpenTelemetry span export to an OTLP/HTTP collector";
-
-      endpoint = mkOption {
-        type = types.nullOr types.str;
-        default = null;
-        description = ''
-          OTLP/HTTP base URL; spans are posted to `<endpoint>/v1/traces`.
-          Null: `http://127.0.0.1:4318`, the collector's default receiver.
-        '';
-      };
-
-      serviceName = mkOption {
-        type = types.nullOr types.str;
-        default = null;
-        description = "`service.name` on exported spans. Null: `garret-pusher`, the service's own name with a `garret-` prefix.";
-      };
-
-      sampleRatio = mkOption {
-        type = types.nullOr (types.numbers.between 0.0 1.0);
-        default = null;
-        description = ''
-          Fraction of new traces sampled, 0.0..=1.0. Children keep their
-          parent's sampling decision, so a trace is sampled or not as a
-          whole and a caller's decision is never overridden. Null: 1.0.
-        '';
-      };
-    };
+    telemetry = common.telemetryOptions "pusher";
 
     oidc = mkOption {
       type = types.listOf (types.submodule {
@@ -268,8 +232,7 @@ in
           `--repair` in `extraArgs` the run is a read-only dry run. Its findings
           reach the `garret_fsck_findings` gauge, and the unit fails (exit 1)
           when it finds dangling rows or size mismatches. Needs
-          `adminSocketPath` and `quotaBytes` (fsck reads the orphan grace
-          from the `[gc]` section and refuses without it).
+          `adminSocketPath`.
 
           One run lists the whole bucket (one S3 `ListObjectsV2` request per
           1000 blobs, no per-object requests) and pages through every Object row,
@@ -302,13 +265,9 @@ in
       message = "services.garret.pusher.fsck.calendar needs adminSocketPath: fsck runs on the admin socket.";
     }
     {
-      assertion = cfg.fsck.calendar == null || cfg.quotaBytes != null;
-      message = "services.garret.pusher.fsck.calendar needs quotaBytes: fsck reads the orphan grace from the [gc] section and refuses without it.";
-    }
-    {
       assertion = cfg.quotaBytes != null
-        || lib.all (v: v == null) [ cfg.watermarks.high cfg.watermarks.low cfg.gcIntervalSeconds cfg.orphanGraceSeconds ];
-      message = "services.garret.pusher: watermarks, gcIntervalSeconds and orphanGraceSeconds need quotaBytes: GC runs only with a quota.";
+        || lib.all (v: v == null) [ cfg.watermarks.high cfg.watermarks.low cfg.gcIntervalSeconds ];
+      message = "services.garret.pusher: watermarks and gcIntervalSeconds need quotaBytes: eviction runs only with a quota.";
     }];
 
     systemd.services.garret-pusher = {

@@ -6,15 +6,15 @@
 
 use std::{collections::HashSet, path::Path, sync::Arc};
 
+use crate::{db, narinfo};
 use anyhow::{Context, Result};
 use garret_common::admin::{Request, Response};
-use garret_server::{db, narinfo};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
 };
 
-use crate::{
+use crate::pusher::{
     deletion::Deletion,
     fsck,
     gc::Gc,
@@ -114,19 +114,16 @@ async fn dispatch(request: Request, state: &AppState) -> Response {
         Request::Fsck {
             verify_sizes,
             repair,
-        } => match gc {
-            Some(gc) => {
-                fsck::run(
-                    state,
-                    gc.orphan_grace(),
-                    fsck::QUIESCE_TIMEOUT,
-                    verify_sizes,
-                    repair,
-                )
-                .await
-            }
-            None => Ok(no_gc()),
-        },
+        } => {
+            fsck::run(
+                state,
+                state.orphan_grace,
+                fsck::QUIESCE_TIMEOUT,
+                verify_sizes,
+                repair,
+            )
+            .await
+        }
         Request::Prune { before, dry_run } => prune(state, before, dry_run).await,
         Request::DeletePushedBy {
             subject,
@@ -140,8 +137,7 @@ async fn dispatch(request: Request, state: &AppState) -> Response {
     })
 }
 
-/// The reply to a command that needs the `[gc]` section: `gc run`, and
-/// `fsck`, whose guards use the orphan grace.
+/// The reply to `gc run` without a `[gc]` section.
 fn no_gc() -> Response {
     Response::Error {
         message: "no [gc] section is configured".into(),
@@ -429,8 +425,8 @@ fn backup_to(source: &str, dest: &Path) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::testing::{open_db, test_state, test_state_with_storage};
-    use garret_server::testing::{S3_DELETED, fake_s3, object, scratch_dir};
+    use crate::pusher::state::testing::{open_db, test_state, test_state_with_storage};
+    use crate::testing::{S3_DELETED, fake_s3, object, scratch_dir};
 
     fn push(conn: &mut rusqlite::Connection, hash: &str, subject: &str, at: i64) {
         let object = db::Object {

@@ -227,7 +227,7 @@ mod tests {
 
     #[test]
     fn render_has_extended_and_negotiation_buckets() {
-        let handle = install("test").unwrap();
+        let handle = &*crate::testing::METRICS;
         metrics::histogram!("garret_x_duration_seconds").record(1.0);
         metrics::histogram!("garret_negotiation_batch_size").record(3.0);
         metrics::histogram!("garret_negotiation_missing_ratio").record(0.5);
