@@ -6,15 +6,15 @@
 
 use std::{collections::HashSet, path::Path, sync::Arc};
 
+use crate::{db, narinfo};
 use anyhow::{Context, Result};
 use garret_common::admin::{Request, Response};
-use garret_server::{db, narinfo};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
 };
 
-use crate::{
+use crate::pusher::{
     deletion::Deletion,
     fsck,
     gc::Gc,
@@ -429,8 +429,8 @@ fn backup_to(source: &str, dest: &Path) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::testing::{open_db, test_state, test_state_with_storage};
-    use garret_server::testing::{S3_DELETED, fake_s3, object, scratch_dir};
+    use crate::pusher::state::testing::{open_db, test_state, test_state_with_storage};
+    use crate::testing::{S3_DELETED, fake_s3, object, scratch_dir};
 
     fn push(conn: &mut rusqlite::Connection, hash: &str, subject: &str, at: i64) {
         let object = db::Object {

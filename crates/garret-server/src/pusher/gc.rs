@@ -7,19 +7,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
-use garret_common::unix_now;
-use garret_server::{
+use crate::{
     config::GcConfig,
     db,
     inflight::InFlight,
     storage::{self, Storage},
 };
+use anyhow::Result;
+use garret_common::unix_now;
 use parking_lot::Mutex;
 use rusqlite::Connection;
 use tracing::Instrument as _;
 
-use crate::{
+use crate::pusher::{
     deletion::Deletion,
     state::{db_run, db_run_quiet},
 };
@@ -305,9 +305,9 @@ fn counted<T>(phase: &'static str, result: Result<T>) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::testing::open_db;
-    use garret_server::inflight;
-    use garret_server::testing::{S3_DELETED, fake_s3, gc_config, object, unreachable_storage};
+    use crate::inflight;
+    use crate::pusher::state::testing::open_db;
+    use crate::testing::{S3_DELETED, fake_s3, gc_config, object, unreachable_storage};
 
     /// An S3 stand-in that acknowledges every `DeleteObjects`, holding the
     /// first until the returned sender fires: it parks a GC pass between its
@@ -334,10 +334,7 @@ mod tests {
         (storage, held_rx, release_tx)
     }
 
-    /// The process-wide recorder, installed on first use and shared by every
-    /// test in this binary.
-    static METRICS: std::sync::LazyLock<metrics_exporter_prometheus::PrometheusHandle> =
-        std::sync::LazyLock::new(|| garret_server::metrics::install("garret-pusher").unwrap());
+    use crate::testing::METRICS;
 
     fn gc_failures(phase: &str) -> u64 {
         let series = format!("garret_gc_failures_total{{phase=\"{phase}\"}} ");

@@ -7,6 +7,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::{
+    auth::{self, Authenticator, Rejection},
+    browse,
+    config::{IssuerConfig, PullerConfig},
+    db, metrics as garret_metrics, narinfo,
+    storage::{self, Storage},
+};
 use anyhow::{Context, Result};
 use axum::{
     Router,
@@ -16,13 +23,6 @@ use axum::{
     routing::get,
 };
 use garret_common::{is_store_hash, unix_now, wire};
-use garret_server::{
-    auth::{self, Authenticator, Rejection},
-    browse,
-    config::{IssuerConfig, PullerConfig},
-    db, metrics as garret_metrics, narinfo,
-    storage::{self, Storage},
-};
 use parking_lot::Mutex;
 use serde::Deserialize;
 
@@ -276,8 +276,7 @@ where
     let waited = Instant::now();
     let mut conn = conn.lock_owned().await;
     let waited = waited.elapsed();
-    metrics::histogram!(garret_server::metrics::DB_LOCK_WAIT_SECONDS, "conn" => which)
-        .record(waited);
+    metrics::histogram!(crate::metrics::DB_LOCK_WAIT_SECONDS, "conn" => which).record(waited);
     // A blocking thread does not inherit the async caller's span: enter it
     // there, so the query span is a child of the request that caused it.
     let span = tracing::debug_span!(
@@ -317,8 +316,7 @@ where
         let waited = Instant::now();
         let conn = conn.blocking_lock();
         let waited = waited.elapsed();
-        metrics::histogram!(garret_server::metrics::DB_LOCK_WAIT_SECONDS, "conn" => "pull")
-            .record(waited);
+        metrics::histogram!(crate::metrics::DB_LOCK_WAIT_SECONDS, "conn" => "pull").record(waited);
         span.record("db.lock_wait_ms", waited.as_millis() as u64);
         if Instant::now() > deadline {
             anyhow::bail!("pull read abandoned: budget elapsed while queued");
@@ -419,7 +417,9 @@ fn browse_routes(issuer: Option<&IssuerConfig>) -> Result<Router<Arc<AppState>>>
 /// futex wakeups without adding concurrency.
 const MAX_BLOCKING_THREADS: usize = 8;
 
-fn main() -> Result<()> {
+/// Runs the Puller with the config file named by the first argument, until
+/// SIGTERM or SIGINT.
+pub fn main() -> Result<()> {
     // Explicit, rather than #[tokio::main], for the blocking-pool bound. The
     // worker count keeps the default (one per core). A read that finds no free
     // blocking thread waits in the pool's queue, and its budget still trips:
@@ -432,11 +432,11 @@ fn main() -> Result<()> {
 }
 
 async fn run() -> Result<()> {
-    let garret_server::runtime::Started {
+    let crate::runtime::Started {
         config: cfg,
         listener,
         telemetry,
-    } = garret_server::runtime::start::<PullerConfig>("puller").await?;
+    } = crate::runtime::start::<PullerConfig>("puller").await?;
 
     let state = Arc::new(AppState {
         db: OnceLock::new(),
@@ -519,17 +519,15 @@ async fn run() -> Result<()> {
     // and extracts trace context on every request, which is pure cost when
     // nothing exports.
     let app = if telemetry.enabled() {
-        app.layer(axum::middleware::from_fn(
-            garret_server::telemetry::track_http,
-        ))
+        app.layer(axum::middleware::from_fn(crate::telemetry::track_http))
     } else {
         app
     };
 
-    garret_server::runtime::notify_ready();
+    crate::runtime::notify_ready();
     // SIGTERM/SIGINT stops accepting, drains, and lets the span exporter
     // flush before the process exits.
-    garret_server::runtime::serve(listener, app, garret_server::runtime::stop_signal()).await?;
+    crate::runtime::serve(listener, app, crate::runtime::stop_signal()).await?;
     telemetry.shutdown();
     Ok(())
 }
@@ -830,7 +828,7 @@ async fn list_pins(State(state): State<Arc<AppState>>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use garret_server::testing::{object, scratch_dir, unreachable_storage};
+    use crate::testing::{object, scratch_dir, unreachable_storage};
 
     fn wrap(conn: rusqlite::Connection) -> Conn {
         Arc::new(tokio::sync::Mutex::new(conn))
@@ -1229,7 +1227,7 @@ mod tests {
     /// 404, not a 401 that counts as a browse auth failure.
     #[tokio::test]
     async fn browse_auth_leaves_unmatched_paths_a_plain_404() {
-        let issuer = garret_server::testing::dev_issuer("unused");
+        let issuer = crate::testing::dev_issuer("unused");
         let app = pull_routes()
             .merge(browse_routes(Some(&issuer)).unwrap())
             .with_state(state().await);
@@ -1246,7 +1244,7 @@ mod tests {
     /// at page 1.
     #[tokio::test]
     async fn a_malformed_browse_cursor_is_a_400() {
-        use garret_server::testing::{DEV_ISSUER, dev_issuer, jwks_file, sign};
+        use crate::testing::{DEV_ISSUER, dev_issuer, jwks_file, sign};
         use tower::ServiceExt;
 
         let jwks = jwks_file();

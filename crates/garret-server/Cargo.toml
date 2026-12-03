@@ -4,11 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[features]
-# Test fixtures for the binaries: tokens/JWKS, objects, S3 stand-ins,
-# scratch dirs.
-test-support = ["dep:aws-lc-rs"]
-
 [dependencies]
 parking_lot = "0.12"
 bytes = "1"
@@ -21,7 +16,7 @@ crc32fast = "1"
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.17", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time", "signal"] }
-axum = "0.8"
+axum = { version = "0.8", features = ["query"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Optional OTLP/HTTP span export. 0.31 is the release line whose HTTP client
@@ -43,6 +38,9 @@ hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["http1", "server", "server-graceful", "service", "tokio"] }
 garret-common.workspace = true
 anyhow = "1"
+fastrand = "2"
+tokio-util = "0.7"
+zstd = "0.13"
 # No legacy `rustls` feature on aws-sdk-s3: it selects the hyper 0.14 /
 # rustls 0.21 client. `default-https-client` brings hyper 1 + rustls 0.23.
 # sigv4a (multi-region access points) is unused.
@@ -51,9 +49,6 @@ aws-sdk-s3 = { version = "1", default-features = false, features = ["behavior-ve
 base64 = "0.22"
 # aws_lc_rs: aws-lc-rs is already in the tree via rustls 0.23; rust_crypto would add the rsa crate stack.
 jsonwebtoken = { version = "10", default-features = false, features = ["aws_lc_rs"] }
-# Test-support only: generates the fixture signing key at run time, so no
-# private key is committed. Already in the tree via rustls.
-aws-lc-rs = { version = "1", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 ed25519-dalek = "2"
 rusqlite = { version = "0.37", features = ["bundled"] }
@@ -68,7 +63,9 @@ toml = "0.9"
 sha2 = { version = "0.10", features = ["asm"] }
 
 [dev-dependencies]
-garret-server = { path = ".", features = ["test-support"] }
+# Generates the fixture signing key at run time, so no private key is
+# committed. Already in the tree via rustls.
+aws-lc-rs = "1"
 tower = { version = "0.5", features = ["util"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 # Paused clocks, so timeout tests don't wait out real minutes.

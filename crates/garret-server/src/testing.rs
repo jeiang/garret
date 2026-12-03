@@ -1,8 +1,8 @@
-//! Test-only fixtures (feature `test-support`): an RSA key generated once
+//! Test-only fixtures: an RSA key generated once
 //! per test process, its JWKS, a token signer, and an issuer trusting it, so
 //! router tests can send a verified token (no private key is committed);
 //! plus Object rows, S3 stand-ins, a GC config, and self-removing scratch
-//! directories shared by every crate's tests.
+//! directories.
 
 use std::{
     ops::Deref,
@@ -21,6 +21,11 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use crate::config::{GcConfig, IssuerConfig, S3Config};
 use crate::db::Object;
 use crate::storage::Storage;
+
+/// The process-wide Prometheus recorder, installed on first use and shared
+/// by every test that reads the global metrics.
+pub static METRICS: std::sync::LazyLock<metrics_exporter_prometheus::PrometheusHandle> =
+    std::sync::LazyLock::new(|| crate::metrics::install("test").unwrap());
 
 /// The `kid` of the fixture key.
 pub const KID: &str = "test-key";

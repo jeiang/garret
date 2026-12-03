@@ -1408,50 +1408,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "garret-puller"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "garret-common",
- "garret-server",
- "metrics",
- "metrics-exporter-prometheus",
- "parking_lot",
- "reqwest",
- "rusqlite",
- "serde",
- "tokio",
- "tower",
- "tracing",
-]
-
-[[package]]
-name = "garret-pusher"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "bytes",
- "fastrand",
- "futures",
- "garret-common",
- "garret-server",
- "metrics",
- "metrics-exporter-prometheus",
- "parking_lot",
- "rusqlite",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "tokio-util",
- "tower",
- "tracing",
- "tracing-subscriber",
- "zstd",
-]
-
-[[package]]
 name = "garret-server"
 version = "0.1.0"
 dependencies = [
@@ -1464,9 +1420,9 @@ dependencies = [
  "bytes",
  "crc32fast",
  "ed25519-dalek",
+ "fastrand",
  "futures",
  "garret-common",
- "garret-server",
  "http-body 1.1.0",
  "hyper",
  "hyper-util",
@@ -1483,11 +1439,13 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "tokio-util",
  "toml",
  "tower",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "zstd",
 ]
 
 [[package]]

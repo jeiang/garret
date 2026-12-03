@@ -4,16 +4,16 @@
 
 use std::{sync::Arc, time::Duration};
 
+use crate::{db, inflight::InFlight, storage};
 use anyhow::Result;
 use garret_common::{
     admin::{FsckReport, FsckRow, FsckSizeMismatch, Repair, Response},
     unix_now,
 };
-use garret_server::{db, inflight::InFlight, storage};
 use parking_lot::Mutex;
 use rusqlite::Connection;
 
-use crate::state::{AppState, db_run};
+use crate::pusher::state::{AppState, db_run};
 
 /// Ceiling on how long `--quiesce` waits for in-flight uploads to drain.
 pub const QUIESCE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -255,8 +255,8 @@ async fn apply_repair(conn: &Arc<Mutex<Connection>>, findings: &[Finding]) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::testing::{open_db, test_state_with_storage};
-    use garret_server::testing::object;
+    use crate::pusher::state::testing::{open_db, test_state_with_storage};
+    use crate::testing::object;
 
     fn row(hash: &str, name: &str, created_at: i64, file_size: i64) -> db::ObjectBrief {
         db::ObjectBrief {
@@ -473,7 +473,7 @@ mod tests {
 
     /// An S3 stand-in whose bucket lists no blobs.
     async fn empty_bucket() -> storage::Storage {
-        garret_server::testing::fake_s3(axum::Router::new().fallback(|| async {
+        crate::testing::fake_s3(axum::Router::new().fallback(|| async {
             r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>test</Name><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>"#
         }))
         .await

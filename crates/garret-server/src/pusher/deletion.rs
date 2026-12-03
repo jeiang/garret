@@ -5,11 +5,11 @@
 //! row the upload inserts. Row first, blob second: a failed blob delete leaves
 //! an orphan for the sweep, never a row without a blob.
 
-use anyhow::Result;
-use garret_server::{
+use crate::{
     inflight::{Busy, Claim, InFlight},
     storage::{self, Storage},
 };
+use anyhow::Result;
 
 /// Delete claims held and blobs queued; [`Deletion::finish`] deletes the
 /// blobs, then releases the claims.

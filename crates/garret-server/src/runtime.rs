@@ -125,8 +125,6 @@ fn init_tracing(tracer: Option<opentelemetry_sdk::trace::SdkTracer>) {
                     .with_filter(
                         Targets::new()
                             .with_target("garret_server", LevelFilter::TRACE)
-                            .with_target("garret_pusher", LevelFilter::TRACE)
-                            .with_target("garret_puller", LevelFilter::TRACE)
                             .with_default(LevelFilter::WARN),
                     ),
             )

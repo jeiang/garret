@@ -2,17 +2,17 @@
 
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
-use garret_server::{
+use crate::{
     auth::Authenticator,
     inflight::InFlight,
     narinfo::SigningKeyFile,
     storage::{Storage, UploadLimits},
 };
+use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 
-use crate::gc;
+use crate::pusher::gc;
 
 pub(crate) struct AppState {
     pub conn: Arc<Mutex<rusqlite::Connection>>,
@@ -75,7 +75,7 @@ where
         let waited = std::time::Instant::now();
         let mut conn = conn.lock();
         let waited = waited.elapsed();
-        metrics::histogram!(garret_server::metrics::DB_LOCK_WAIT_SECONDS, "conn" => "pusher")
+        metrics::histogram!(crate::metrics::DB_LOCK_WAIT_SECONDS, "conn" => "pusher")
             .record(waited);
         if let Some(span) = &span {
             span.record("db.lock_wait_ms", waited.as_millis() as u64);
@@ -90,7 +90,7 @@ where
 pub(crate) mod testing {
     use std::time::Duration;
 
-    use garret_server::{db, testing::unreachable_storage};
+    use crate::{db, testing::unreachable_storage};
 
     use super::*;
 
@@ -108,7 +108,7 @@ pub(crate) mod testing {
             storage,
             keys: vec![],
             store_dir: "/nix/store".into(),
-            auth: Authenticator::new(vec![garret_server::testing::dev_issuer("unused")]).unwrap(),
+            auth: Authenticator::new(vec![crate::testing::dev_issuer("unused")]).unwrap(),
             limits: UploadLimits::new(1024 * 1024, 4, 4 * 1024 * 1024, Duration::from_secs(60)),
             uploads: Arc::new(Semaphore::new(1)),
             in_flight: InFlight::new(),
