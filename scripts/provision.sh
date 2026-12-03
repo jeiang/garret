@@ -5,8 +5,8 @@
 #
 # Callers:
 #   scripts/e2e.sh              — the end-to-end gate
-#   scripts/bench-local.sh      — the self-provisioned benchmark run (spec 09)
-#   scripts/bench-pull-sweep.sh — the stepped-concurrency pull sweep (spec 09)
+#   scripts/bench-local.sh      — the self-provisioned benchmark run
+#   scripts/bench-pull-sweep.sh — the stepped-concurrency pull sweep
 # shellcheck shell=bash
 
 say() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
@@ -107,7 +107,7 @@ make_signing_key() {
 
 mint_dev_tokens() {
   say "minting dev-issuer keys and a token"
-  # The dev issuer is a static JWKS on disk (spec 04-auth) — the sanctioned
+  # The dev issuer is a static JWKS on disk — the sanctioned
   # local override. There is no auth-disable flag to reach for instead.
   GARRET_E2E_ROOT="$root" python3 - <<'PY'
 import json, os, time

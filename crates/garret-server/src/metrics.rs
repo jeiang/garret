@@ -1,4 +1,4 @@
-//! Prometheus metrics on a dedicated internal listener (spec 08-observability).
+//! Prometheus metrics on a dedicated internal listener.
 //! The public listener never exposes them.
 
 use std::time::Instant;
@@ -16,7 +16,7 @@ use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 /// Histogram of waits for a SQLite connection's lock, labelled by `conn`.
 pub const DB_LOCK_WAIT_SECONDS: &str = "garret_db_lock_wait_seconds";
 
-/// Bucket bounds from spec 08: bytes 64 KiB…8 GiB, latency 100 us…15 min.
+/// Bucket bounds: bytes 64 KiB…8 GiB, latency 100 us…15 min.
 fn byte_buckets() -> Vec<f64> {
     (16..=33).map(|p| (1u64 << p) as f64).collect()
 }
@@ -28,7 +28,7 @@ fn latency_buckets() -> Vec<f64> {
     ]
 }
 
-/// Installs the global Prometheus recorder with the spec's bucket bounds and
+/// Installs the global Prometheus recorder with these bucket bounds and
 /// sets `garret_build_info`. Call once, before any metric is touched.
 pub fn install(service: &str) -> Result<PrometheusHandle> {
     let handle = PrometheusBuilder::new()

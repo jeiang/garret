@@ -1,5 +1,5 @@
-//! Getting a bearer token, by whichever flow the caller's environment offers
-//! (spec 04-auth). Garret issues no tokens; these all come from an issuer.
+//! Getting a bearer token, by whichever flow the caller's environment offers.
+//! Garret issues no tokens; these all come from an issuer.
 
 use std::{path::PathBuf, time::Duration};
 
@@ -71,7 +71,7 @@ fn save_token(token: &StoredToken) -> Result<()> {
     write_private(&token_path()?, &serde_json::to_vec_pretty(token)?)
 }
 
-/// A refresh token is a credential (spec 04-auth), so its file is never
+/// A refresh token is a credential, so its file is never
 /// readable by anyone else, not even for a moment: it is created mode 0600 in
 /// a 0700 directory, and replaced whole by a rename.
 fn write_private(path: &std::path::Path, contents: &[u8]) -> Result<()> {
@@ -325,8 +325,8 @@ struct GithubToken {
     value: String,
 }
 
-/// GitHub Actions: a fresh runner token for `audience` (ADR-0003 — the
-/// 5-minute TTL is handled client-side by [`TokenSource`], not by an exchange).
+/// GitHub Actions: a fresh runner token for `audience`. The 5-minute TTL is
+/// handled client-side by [`TokenSource`], not by a token exchange.
 async fn github_token(
     http: &reqwest::Client,
     url: &str,
@@ -348,7 +348,7 @@ async fn github_token(
 }
 
 /// Machine clients: a confidential client whose secret lives in a root-owned
-/// file wired by the NixOS module (spec 04-auth).
+/// file wired by the NixOS module.
 async fn client_credentials(
     http: &reqwest::Client,
     issuer: &str,
@@ -399,8 +399,8 @@ fn read_client_secret(path: &std::path::Path) -> Result<String> {
 }
 
 /// Tokens are re-minted this long before their declared lifetime ends. For a
-/// GitHub runner token (five minutes) that is spec 04-auth's "re-mint once
-/// the cached one is >4 min old".
+/// GitHub runner token (five minutes) that means re-minting once the cached
+/// one is over 4 minutes old.
 const EXPIRY_MARGIN_SECS: i64 = 60;
 
 /// Every request to a token provider gives up after this long. The shared

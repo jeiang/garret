@@ -39,6 +39,9 @@ edits `$XDG_CONFIG_HOME/nix/nix.conf` with the same fallback.
 | `zstd_level` | 3 |
 | `max_retries` | 5 |
 | `upload_idle_secs` | 300 |
+| `puller_endpoint` | unset; `use`, `list`, `tree`, `pins` and doctor's `pull` check need it |
+| `public_keys` | `[]`; `garret use` needs at least one |
+| `upstream_keys` | `["cache.nixos.org-1"]` |
 | `[oidc] audience` | required |
 | `[oidc] issuer` | optional |
 | `[oidc] client_id` | optional |
@@ -50,10 +53,10 @@ edits `$XDG_CONFIG_HOME/nix/nix.conf` with the same fallback.
 | `[watch] poll_interval_secs` | 30 |
 | `[watch] max_attempts` | 5 |
 | `[watch] exclude_patterns` | `[]` |
-| `[watch] upstream_keys` | `["cache.nixos.org-1"]` |
+| `[watch] upstream_keys` | unset: the top-level `upstream_keys` applies |
 
-The `[oidc]` table and its `audience` key are required. Only `issuer` and
-`client_id` are optional.
+The `[oidc]` table and its `audience` key are required; every other `[oidc]`
+key is optional.
 
 `garret login` writes `endpoint`, `puller_endpoint`, `public_keys` and the three
 advertised `[oidc]` keys — `issuer`, `client_id`, `audience`. It does not write

@@ -1,4 +1,4 @@
-//! `garret` — the CLI that drives the Pusher (spec 06-client).
+//! `garret` — the CLI that drives the Pusher.
 
 use std::io::IsTerminal;
 use std::time::Duration;

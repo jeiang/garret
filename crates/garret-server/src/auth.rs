@@ -1,8 +1,8 @@
-//! Multi-issuer OIDC validation (spec 04-auth, ADR-0003). Garret issues no
+//! Multi-issuer OIDC validation. Garret issues no
 //! tokens; it validates them against each configured issuer's JWKS.
 //!
 //! Hand-rolled rather than `jwt-authorizer` only because that crate is pinned
-//! to axum 0.7 and ADR-0004 pins us to 0.8.
+//! to axum 0.7 and garret is on 0.8.
 
 use std::{
     collections::HashMap,
@@ -25,7 +25,7 @@ use serde::Deserialize;
 
 use crate::config::{IssuerConfig, check_remote_url, is_remote_url};
 
-/// Clock skew allowance, per spec 04-auth.
+/// Clock skew allowance.
 const LEEWAY_SECS: u64 = 60;
 /// Floor between the end of one JWKS fetch attempt and the start of the
 /// next, successful or not, so neither an unknown-kid flood nor a down issuer
@@ -65,7 +65,7 @@ struct Claims {
     /// GitHub Actions: whether the triggering ref is protected.
     #[serde(default)]
     ref_protected: Option<String>,
-    /// GitHub Actions: the immutable owner id (names are renameable, spec 04).
+    /// GitHub Actions: the immutable owner id (names are renameable).
     #[serde(default)]
     repository_owner_id: Option<String>,
     #[serde(rename = "ref", default)]
@@ -162,8 +162,7 @@ impl Authenticator {
     }
 
     /// The verdict and the issuer label: the configured issuer's URL, never
-    /// the token's own `iss`, which anyone can set; labels must stay bounded
-    /// (spec 08).
+    /// the token's own `iss`, which anyone can set; labels must stay bounded.
     async fn check(&self, token: &str) -> (String, Result<Subject, Refusal>) {
         match self.route(token) {
             Ok(issuer) => (issuer.cfg.issuer.clone(), self.verify(issuer, token).await),
@@ -248,7 +247,7 @@ pub enum Rejection {
 }
 
 impl Rejection {
-    /// Why the token was refused, escaped and bounded for the log (spec 08);
+    /// Why the token was refused, escaped and bounded for the log;
     /// `None` when no token was sent.
     pub fn reason(&self) -> Option<&str> {
         match self {
@@ -258,7 +257,7 @@ impl Rejection {
     }
 
     /// `403` for [`Rejection::Refused`], so clients neither renew nor retry;
-    /// `401` with `WWW-Authenticate: Bearer` for everything else (spec 04).
+    /// `401` with `WWW-Authenticate: Bearer` for everything else.
     /// `body` is the service's own error format.
     pub fn respond(&self, body: impl IntoResponse) -> Response {
         match self {
@@ -288,7 +287,7 @@ pub async fn bearer(auth: &Authenticator, headers: &HeaderMap) -> Result<Subject
         })
 }
 
-/// The `outcome` label of `garret_auth_validations_total` (spec 08).
+/// The `outcome` label of `garret_auth_validations_total`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
     Accepted,
@@ -316,7 +315,7 @@ impl Outcome {
 }
 
 /// The failed policy gate: the `claim` label of
-/// `garret_auth_unauthorized_total` (spec 08).
+/// `garret_auth_unauthorized_total`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Gate {
     Owner,
@@ -392,7 +391,7 @@ async fn fetch_keys(
             .text()
             .await?
     } else if cfg.jwks_url.is_some() {
-        // A local path is the sanctioned dev-issuer override (spec 04), and
+        // A local path is the sanctioned dev-issuer override, and
         // only as the configured `jwks_url`: a discovery document must never
         // point us at a file.
         std::fs::read_to_string(&url).with_context(|| format!("reading JWKS file {url}"))?
@@ -514,7 +513,7 @@ fn base64_url(s: &str) -> Result<Vec<u8>> {
     Ok(URL_SAFE_NO_PAD.decode(s)?)
 }
 
-/// Authorization, which lives at the issuer wherever possible (ADR-0003):
+/// Authorization, which lives at the issuer wherever possible:
 /// Pocket ID grants by audience alone unless groups are configured; GitHub
 /// grants by immutable owner id and optional ref, repository, event and
 /// workflow constraints. A refusal carries the failed [`Gate`] for
@@ -1137,7 +1136,7 @@ mod tests {
         assert_eq!(verdict.unwrap_err().outcome, Outcome::JwksUnavailable);
     }
 
-    /// Metric label values are a public contract (spec 08): a renamed one
+    /// Metric label values are a public contract: a renamed one
     /// breaks every dashboard and alert keyed on it.
     #[test]
     fn outcome_and_gate_labels_match_spec_08() {
@@ -1180,7 +1179,7 @@ mod tests {
 
     /// Only a verified token a policy gate refuses is a 403 without
     /// `WWW-Authenticate`; a missing, malformed or unverifiable token is a 401
-    /// asking for a bearer token (spec 04).
+    /// asking for a bearer token.
     #[tokio::test]
     async fn bearer_answers_403_only_for_a_policy_refusal() {
         let jwks = crate::testing::jwks_file();

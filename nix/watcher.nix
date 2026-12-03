@@ -1,5 +1,5 @@
 # NixOS module for the store watcher, which runs on build machines rather than
-# the cache host (spec 06-client, 10-packaging).
+# the cache host.
 self: { config, lib, pkgs, ... }:
 
 let
@@ -144,7 +144,7 @@ in
         StateDirectory = "garret";
         RuntimeDirectory = "garret";
         # Root: the client secret file is root's. Reading the nix database needs
-        # only read access (spec 06-client), which the CI user has too.
+        # only read access, which the CI user has too.
         User = "root";
         ReadWritePaths = [ (builtins.dirOf cfg.cursorPath) ];
       };

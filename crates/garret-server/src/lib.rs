@@ -20,7 +20,7 @@ use anyhow::Result;
 /// Reads and parses every configured signing key file, failing on the first
 /// unreadable or malformed one — a partial key set would sign with fewer keys
 /// than the rotation plan expects. A key readable by group or other is
-/// refused too (ADR-0009): the Puller's user must not be able to read it.
+/// refused too: the Puller's user must not be able to read it.
 pub fn load_signing_keys(paths: &[String]) -> Result<Vec<narinfo::SigningKeyFile>> {
     paths
         .iter()
@@ -31,7 +31,7 @@ pub fn load_signing_keys(paths: &[String]) -> Result<Vec<narinfo::SigningKeyFile
                 if mode & 0o077 != 0 {
                     anyhow::bail!(
                         "signing key {p} is readable by group/other (mode {mode:04o}); \
-                         fix with `chmod 0400 {p}` and `chown garret {p}` (ADR-0009)"
+                         fix with `chmod 0400 {p}` and `chown garret {p}`"
                     );
                 }
             }

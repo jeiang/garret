@@ -25,8 +25,8 @@ Pin a revision with `github:jeiang/garret/<rev>#garret` to keep a fixed version.
 | `garret-bench` | The load harness |
 | `garret-deps` | Compiled third-party dependencies; a build-time input only |
 
-The NixOS modules `services.garret-pusher`, `services.garret-puller` and
-`services.garret-watcher` default to these packages.
+The NixOS modules `services.garret.pusher`, `services.garret.puller` and
+`services.garret.watcher` default to these packages.
 
 ## Point nix at your cache
 

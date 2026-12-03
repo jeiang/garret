@@ -1,4 +1,4 @@
-//! `garret-bench` — load harness (spec 09-benchmarks).
+//! `garret-bench` — load harness.
 //!
 //! Speaks the real protocol: negotiation-free PUTs with the length-prefixed
 //! preamble, zstd, and 429 backoff. It builds bodies itself rather than
@@ -6,10 +6,9 @@
 //! reproducible corpus, not to exercise nix. Bodies are prepared before the
 //! timed phase, so a run measures the server rather than the bench client.
 //!
-//! Three scenarios (spec 09), one per subcommand plus `all`:
+//! Three scenarios, one per subcommand plus `all`:
 //! - `push`   — the headline: N concurrent pushers over the corpus.
-//! - `stream` — single-stream large bodies (1 MiB / 100 MiB / 2 GiB), the
-//!   regression gate for HTTP/2 flow-control tuning.
+//! - `stream` — single-stream large bodies (1 MiB / 100 MiB / 2 GiB).
 //! - `pull`   — concurrent narinfo + redirect issuance against the Puller.
 
 mod corpus;
@@ -193,7 +192,7 @@ struct PushResults {
     uncontended_median_ms: u64,
     /// p99 of each NAR's loaded time divided by its *own* uncontended time.
     ///
-    /// Neither this nor absolute p99 supports the spec's fixed 3x budget.
+    /// Neither this nor absolute p99 supports a fixed 3x budget.
     /// Absolute p99 against a median measures the corpus's size spread — on a
     /// deliberately fat-tailed corpus the largest NAR exceeds 3x the median
     /// NAR at any concurrency, including none. This ratio instead measures
@@ -210,8 +209,7 @@ struct StreamResult {
     size_bytes: u64,
     reps: usize,
     median_seconds: f64,
-    /// Payload MiB/s over the median rep — single-stream, so this is the
-    /// HTTP/2 flow-control regression number.
+    /// Payload MiB/s over the median rep, single-stream.
     mib_per_sec: f64,
     failed: u64,
     /// 429s and dropped connections retried across the reps, as in `push`.
@@ -648,7 +646,7 @@ fn percentile(sorted: &[u64], p: f64) -> u64 {
     sorted[index.min(sorted.len() - 1)]
 }
 
-/// The Pusher verifies the NarHash and NarSize (ADR-0010), so both are real.
+/// The Pusher verifies the NarHash and NarSize, so both are real.
 fn preamble_for(entry: &corpus::Entry, nar_hash: String) -> Preamble {
     Preamble {
         store_path: entry.store_path(),
@@ -802,7 +800,7 @@ where
                 };
             }
             // The server answers `exists` and 429 sheds before reading the
-            // body, then closes the connection (spec 01) — a client still
+            // body, then closes the connection — a client still
             // writing sometimes gets the RST before the response and sees a
             // broken pipe instead. Idempotent by negotiation, so retried on
             // the same schedule as an explicit shed.

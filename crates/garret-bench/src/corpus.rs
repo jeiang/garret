@@ -1,5 +1,5 @@
-//! A seeded synthetic corpus reproducing the measured NAR-size distribution
-//! (spec 09-benchmarks): many KB–MB paths, a fat tail, one multi-GB blob, and
+//! A seeded synthetic corpus reproducing the measured NAR-size distribution:
+//! many KB–MB paths, a fat tail, one multi-GB blob, and
 //! a compressibility mix including an incompressible "model weights" slice.
 //!
 //! Seeded so the corpus is identical on any machine — results are comparable

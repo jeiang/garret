@@ -190,7 +190,7 @@ jobs:
 
       - name: NixOS module test
         # Boots the pusher and puller modules and checks the service-user
-        # boundary between them (ADR-0009).
+        # boundary between them.
         run: nix build .#checks.x86_64-linux.module --print-build-logs
 
   # ----------------------------------------------------------------- push ---

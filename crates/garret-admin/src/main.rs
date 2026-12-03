@@ -1,4 +1,4 @@
-//! `garret-admin` — local operator tool (spec 10-packaging).
+//! `garret-admin` — local operator tool.
 //!
 //! Key operations are offline file operations. Everything touching the DB goes
 //! through the Pusher's admin socket, because the Pusher owns all writes: this
@@ -67,7 +67,7 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
-    /// Pin an object's closure as a GC-exempt root (spec 05)
+    /// Pin an object's closure as a GC-exempt root
     Pin {
         /// Pin name (re-pinning a name replaces it)
         name: String,
@@ -81,7 +81,7 @@ enum Command {
     },
     /// Remove a pin by name
     Unpin { name: String },
-    /// Audit row ⇔ blob consistency (spec 02/03); dry-run by default
+    /// Audit row ⇔ blob consistency; dry-run by default
     Fsck {
         /// Delete dangling rows and size-mismatched rows
         #[arg(long)]
@@ -97,10 +97,10 @@ enum Command {
         json: bool,
     },
     /// Delete every closure last pushed before a cutoff, keeping anything a
-    /// newer push or a live pin still needs (spec 05); dry-run by default
+    /// newer push or a live pin still needs; dry-run by default
     Prune {
         /// Cutoff: a UTC date (`2026-06-01`) or an age (`90d`); older than
-        /// the push grace (spec 05)
+        /// the push grace
         #[arg(long)]
         before: String,
         /// Delete; without this, only list what would be deleted

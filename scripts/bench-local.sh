@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Self-provisioned benchmark run (spec 09): throwaway versitygw + both services
+# Self-provisioned benchmark run: throwaway versitygw + both services
 # from the flake, all three garret-bench scenarios in release mode, and the
 # Pusher's RSS sampled throughout — the one criterion the harness cannot see
 # from the outside. Leaves bench-results.json behind for `just bench-compare`.
@@ -17,7 +17,7 @@ start_s3
 make_signing_key
 mint_dev_tokens
 
-# The RSS criterion (spec 09 scenario 1: peak RSS < 2x max_in_flight_bytes) is
+# The RSS criterion (peak RSS < 2x max_in_flight_bytes) is
 # measured against the in-flight cap this script writes, so the budget and the
 # Pusher always agree. GARRET_IN_FLIGHT_CAP sets it so a memory-limited sandbox
 # can size the Pusher to its box, exactly as a real deployment would.
@@ -52,7 +52,7 @@ export GARRET_TOKEN
   --json "$out" \
   ${GARRET_BENCH_ARGS:-}
 
-say "memory criterion (spec 09 scenario 1)"
+say "memory criterion"
 # ps reports RSS in KiB on both macOS and Linux.
 peak_kib=$(sort -n "$rss_log" | tail -1)
 final_kib=$(tail -1 "$rss_log")

@@ -1,4 +1,4 @@
-//! The Pusher's admin socket (spec 10-packaging). Owner-only by file mode
+//! The Pusher's admin socket. Owner-only by file mode
 //! (0600, the Pusher's own user): only root and the Pusher's uid can connect,
 //! and both already hold everything the socket grants, so there is no
 //! separate auth layer to keep in sync. That is why no other process may run
@@ -170,7 +170,7 @@ struct Deleted {
 }
 
 /// Removes objects outright: row first, blob second, exactly as GC does
-/// (spec 05) so a failed blob delete leaves an orphan for the sweep rather
+/// so a failed blob delete leaves an orphan for the sweep rather
 /// than a row pointing at nothing.
 ///
 /// Deliberately unconditional -- it does not check whether anything still
@@ -226,7 +226,7 @@ async fn delete(state: &AppState, hashes: &[String], dry_run: bool) -> Result<De
     Ok(done)
 }
 
-/// Incident response after a push credential leaks (spec 10-packaging): every
+/// Incident response after a push credential leaks: every
 /// object `subject` pushed, optionally only since a cutoff, removed through
 /// [`delete`] so it gets exactly the treatment a hand-typed hash list would.
 async fn delete_pushed_by(
@@ -287,7 +287,7 @@ async fn delete_listed(
     Ok((matched, done.bytes_freed))
 }
 
-/// Deletes old closures (spec 05). Unlike GC this ignores quota: the operator
+/// Deletes old closures. Unlike GC this ignores quota: the operator
 /// chose the cutoff.
 async fn prune(state: &AppState, before: i64, dry_run: bool) -> Result<Response> {
     let in_flight = state.in_flight.clone();
@@ -326,7 +326,7 @@ async fn prune(state: &AppState, before: i64, dry_run: bool) -> Result<Response>
 }
 
 /// Backfills signatures after a key is added, so both the old and new key
-/// appear on every object during an overlap rotation (spec 10-packaging).
+/// appear on every object during an overlap rotation.
 ///
 /// A row is re-signed only if one of its existing signatures verifies under a
 /// configured key: re-signing blindly would turn tampered metadata (a database
@@ -379,7 +379,7 @@ async fn resign(state: &AppState) -> Result<Response> {
 }
 
 /// The online backup: a consistent copy of the whole database, taken while
-/// both services keep running (spec 10-packaging). Copies on a connection of
+/// both services keep running. Copies on a connection of
 /// its own, so pushes never wait on it.
 async fn backup(state: &AppState, dest: String) -> Result<Response> {
     let source = state.db_path.clone();

@@ -1,4 +1,4 @@
-//! The one deletion sequence (spec 05), shared by GC, `garret-admin delete`
+//! The one deletion sequence, shared by GC, `garret-admin delete`
 //! and prune: claim the path, delete its row, delete its blob, release the
 //! claim. The claim spans the row and blob deletes: an upload of the path in
 //! between would write a blob that the pending delete then removes, under the

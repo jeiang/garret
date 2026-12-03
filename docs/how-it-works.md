@@ -7,8 +7,9 @@ of the system, not its wire formats.
 
 The split is about exposure and authentication, not placement. The Pusher
 decides who may write and is never public; the Puller serves reads to anyone and
-holds no authority to write. Both run on one host and share one database file
-and one bucket, so there is no network hop between them and no second copy of
+holds neither the signing keys nor bucket write access. Its only database write
+is the last-accessed time eviction orders by. Both run on one host and share
+one database file and one bucket, so there is no network hop between them and no second copy of
 the metadata.
 
 ## Push

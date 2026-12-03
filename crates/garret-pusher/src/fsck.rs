@@ -1,7 +1,6 @@
-//! `garret-admin fsck` (spec 02/03): verifies row ⇒ blob and reports/repairs
+//! `garret-admin fsck`: verifies row ⇒ blob and reports/repairs
 //! drift. Runs inside the Pusher so repair can reuse [`db::delete_object`]
-//! under the single-writer connection, exactly like `resign`/`delete`
-//! (spec 10-packaging).
+//! under the single-writer connection, exactly like `resign`/`delete`.
 
 use std::{sync::Arc, time::Duration};
 
@@ -17,8 +16,6 @@ use rusqlite::Connection;
 use crate::state::{AppState, db_run};
 
 /// Ceiling on how long `--quiesce` waits for in-flight uploads to drain.
-/// ponytail: fixed timeout, add a CLI/config knob if an operator ever needs
-/// to wait longer than 5 minutes for uploads to drain.
 pub const QUIESCE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Runs one fsck pass: lists the bucket, then reads the rows it needs, in

@@ -1,5 +1,5 @@
 //! Puller: the public Nix substituter. Serves narinfo (it holds the
-//! signatures) and redirects NAR requests to presigned S3 URLs (ADR-0005).
+//! signatures) and redirects NAR requests to presigned S3 URLs.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -33,7 +33,7 @@ type Conn = Arc<tokio::sync::Mutex<rusqlite::Connection>>;
 
 /// The Puller's database connections, opened together once the Pusher has
 /// created the database. Separate connections, so neither a bump flush
-/// waiting on a Pusher write nor a slow browse query (spec 07) ever holds up
+/// waiting on a Pusher write nor a slow browse query ever holds up
 /// a pull-path read.
 struct Db {
     pull: Conn,
@@ -42,7 +42,7 @@ struct Db {
 }
 
 struct AppState {
-    /// Empty until the Pusher has created the database (spec 02: it owns the
+    /// Empty until the Pusher has created the database (it owns the
     /// schema). Every reader goes through [`AppState::db`], so a Puller that
     /// boots first answers 503 instead of dying.
     db: OnceLock<Db>,
@@ -147,7 +147,7 @@ const BUMP_BUSY_TIMEOUT: Duration = Duration::from_secs(1);
 /// queues it again after the flush.
 const BUMP_QUEUE_MAX: usize = 100_000;
 
-/// Last-accessed bumps waiting for the next flush (spec 02). Only hits on
+/// Last-accessed bumps waiting for the next flush. Only hits on
 /// stale rows are queued, so it is bounded by the object count — and capped at
 /// [`BUMP_QUEUE_MAX`], so a large cache cannot grow it without bound between
 /// flushes.
@@ -234,7 +234,7 @@ fn unavailable() -> Response {
 }
 
 /// Why a pull-path request degraded to a miss: the `reason` label of
-/// `garret_degraded_total` (spec 08).
+/// `garret_degraded_total`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Degraded {
     DbTimeout,
@@ -254,7 +254,7 @@ impl Degraded {
     }
 }
 
-/// Degrade to a miss (ticket 25). A substituter's contract is bounded latency
+/// Degrade to a miss. A substituter's contract is bounded latency
 /// and harmless failure: nix handles a 404 natively (try the next
 /// substituter, build locally), while a hang stalls builds fleet-wide and a
 /// 500 is noise it isn't built for.
@@ -294,8 +294,8 @@ where
     .unwrap_or_else(|e| Err(anyhow::anyhow!("{which} database task failed: {e}")))
 }
 
-/// A pull-path database read under the configured budget (ticket 25, ADR
-/// 0007), queueing for the connection included. The lock is taken on the
+/// A pull-path database read under the configured budget, queueing for the
+/// connection included. The lock is taken on the
 /// blocking thread, not awaited before it: holding the connection across the
 /// hand-off to the blocking pool serializes that hand-off and costs about 15%
 /// of pull throughput at 20 concurrent clients. A read queued behind a wedged
@@ -393,7 +393,7 @@ fn pull_routes() -> Router<Arc<AppState>> {
 }
 
 /// Browse routes are the only authenticated surface here, and they are
-/// simply absent when no issuer is configured (spec 07). `route_layer` keeps
+/// simply absent when no issuer is configured. `route_layer` keeps
 /// the auth check off unmatched paths, which stay a plain 404.
 fn browse_routes(issuer: Option<&IssuerConfig>) -> Result<Router<Arc<AppState>>> {
     let Some(issuer) = issuer else {
@@ -592,9 +592,9 @@ where
     .unwrap_or_else(|e| Err(format!("probe task failed: {e}")))
 }
 
-/// Deep readiness (spec 08): `/ready`, plus one real read through the
-/// presigned-URL path a substituter follows. Presigning is signature-only
-/// (spec 03), so revoked or rotated S3 credentials or an S4 outage fail
+/// Deep readiness: `/ready`, plus one real read through the
+/// presigned-URL path a substituter follows. Presigning is signature-only,
+/// so revoked or rotated S3 credentials or an S4 outage fail
 /// neither `/ready` nor the NAR redirect itself; only a fetch shows them.
 /// Cached for [`READ_PROBE_TTL`] by [`cached_probe`], so the public route
 /// cannot be used to hammer S4.
@@ -754,7 +754,7 @@ async fn require_browse_oidc(
     }
 }
 
-/// A malformed `cursor` (or `limit`) fails extraction: a `400` (spec 07).
+/// A malformed `cursor` (or `limit`) fails extraction: a `400`.
 #[derive(Debug, Deserialize)]
 struct ListQuery {
     q: Option<String>,
@@ -848,7 +848,7 @@ mod tests {
     }
 
     /// The read is sync under the connection lock; the budget must still
-    /// trip while it is wedged (ticket 25) — hence the blocking pool.
+    /// trip while it is wedged — hence the blocking pool.
     #[tokio::test]
     async fn a_wedged_read_trips_the_budget_instead_of_hanging() {
         let (release, gate) = std::sync::mpsc::channel();
@@ -1243,7 +1243,7 @@ mod tests {
     }
 
     /// A cursor the listing never handed out is a 400, not a silent restart
-    /// at page 1 (spec 07).
+    /// at page 1.
     #[tokio::test]
     async fn a_malformed_browse_cursor_is_a_400() {
         use garret_server::testing::{DEV_ISSUER, dev_issuer, jwks_file, sign};

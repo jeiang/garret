@@ -1,4 +1,4 @@
-//! `garret use` — pointing the local Nix at the cache (spec 06-client).
+//! `garret use` — pointing the local Nix at the cache.
 //!
 //! Writes the *user's* `nix.conf` only. Never `/etc/nix/nix.conf`, never via
 //! sudo: a tool that edits system configuration behind a `use` subcommand is a

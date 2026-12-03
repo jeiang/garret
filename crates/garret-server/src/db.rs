@@ -1,4 +1,4 @@
-//! SQLite access. Schema per spec 02-database; the Pusher owns all writes.
+//! SQLite access. The Pusher owns all writes.
 
 use anyhow::{Context, Result};
 use garret_common::{PUSH_GRACE, PUSH_GRACE_HOURS};
@@ -7,7 +7,8 @@ use rusqlite::{
 };
 
 /// One cached store path: the unit of content in the cache, keyed by its
-/// store path hash. A row exists if and only if its blob does (spec 02).
+/// store path hash. A row implies its blob; a blob without a row is an orphan
+/// the sweep removes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Object {
     /// 32-char nix-base32 store path hash — the object key, and the blob key
@@ -108,7 +109,7 @@ INSERT OR IGNORE INTO stats (id, total_bytes) VALUES (1, 0);
 /// Opens the database with WAL and the pragmas both services rely on.
 ///
 /// `create` belongs to the Pusher alone — it owns the schema. The Puller opens
-/// read-write (it does debounced last-accessed bumps, spec 02) but must never
+/// read-write (it does debounced last-accessed bumps) but must never
 /// conjure a database: an empty one at a typo'd path would serve silent 404s.
 pub fn open(path: &str, create: bool) -> Result<Connection> {
     let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -133,8 +134,8 @@ pub fn open(path: &str, create: bool) -> Result<Connection> {
 }
 
 /// Keeps `-wal` and `-shm` on disk when the last connection closes. The Puller
-/// runs as its own user and cannot create files in the database directory
-/// (ADR-0009), so it can open the database only while they exist, and a
+/// runs as its own user and cannot create files in the database directory,
+/// so it can open the database only while they exist, and a
 /// Pusher exiting with an error after opening would otherwise delete them on
 /// its way out and take the Puller down with it.
 fn persist_wal(conn: &Connection) -> Result<()> {
@@ -316,7 +317,7 @@ pub fn get_object(conn: &Connection, hash: &str) -> Result<Option<Object>> {
 
 /// [`get_object`] plus the row's `last_accessed_at`, read by the same query,
 /// so the Puller decides whether a hit needs a bump without a second lookup
-/// and without a write (spec 02).
+/// and without a write.
 #[tracing::instrument(name = "db.get_object", level = "debug", skip_all, fields(object.hash = hash))]
 pub fn get_object_and_last_accessed(
     conn: &Connection,
@@ -403,8 +404,8 @@ pub fn total_bytes(conn: &Connection) -> Result<i64> {
         .query_row([], |r| r.get(0))?)
 }
 
-/// Re-derives the maintained counter from the rows themselves (spec 05: done
-/// once per GC pass, so drift from any bug is corrected rather than compounded).
+/// Re-derives the maintained counter from the rows themselves (done once per
+/// GC pass, so drift from any bug is corrected rather than compounded).
 pub fn reconcile_total_bytes(conn: &Connection) -> Result<i64> {
     let actual: i64 =
         conn.query_row("SELECT COALESCE(SUM(file_size), 0) FROM objects", [], |r| {
@@ -417,14 +418,14 @@ pub fn reconcile_total_bytes(conn: &Connection) -> Result<i64> {
     Ok(actual)
 }
 
-/// Whether object `o` may be evicted at `:now` (spec 05): nothing else in the
+/// Whether object `o` may be evicted at `:now`: nothing else in the
 /// cache refers to it, no live pin holds it, and it was not pushed or
 /// negotiated within `:grace`. Shared by [`evictable`] and [`evict_object`],
 /// so a candidate the delete refuses is one the next query no longer returns.
 ///
 /// `r.referrer != o.store_path_hash` skips self-edges: an object referring to
 /// itself must not count as a referrer keeping itself alive, or nothing would
-/// ever be evictable (spec 02).
+/// ever be evictable.
 macro_rules! evictable_where {
     () => {
         "NOT EXISTS (
@@ -443,13 +444,13 @@ macro_rules! evictable_where {
 
 /// Objects no surviving object in the cache references, least-recently-accessed
 /// first. Everything returned is evictable *together*: removing one unreferenced
-/// object cannot make another referenced (spec 05).
+/// object cannot make another referenced.
 ///
 /// Live pins are excluded. Only the pinned root needs excluding: eviction is
 /// root-first, so while the pinned row survives, its `object_refs` keep every
 /// closure member referenced and therefore out of this query — the whole
 /// closure is protected without any walk. An expired pin simply stops
-/// matching; no sweep runs (ticket 22).
+/// matching; no sweep runs.
 ///
 /// So is anything pushed within [`PUSH_GRACE`]: a Negotiation that reported
 /// it present refreshed its `pushed_at`, and that push may not have uploaded
@@ -495,7 +496,7 @@ pub fn evict_object(conn: &mut Connection, hash: &str, now: i64) -> Result<Optio
 }
 
 /// Creates or replaces a pin (idempotent, ncps semantics). Pinning a hash not
-/// in the cache is a hard error, not a no-op (ticket 22).
+/// in the cache is a hard error, not a no-op.
 pub fn pin(
     conn: &Connection,
     name: &str,
@@ -652,7 +653,7 @@ pub fn object_count(conn: &Connection) -> Result<i64> {
     Ok(conn.query_row("SELECT COUNT(*) FROM objects", [], |r| r.get(0))?)
 }
 
-/// Debounced last-accessed bumps (spec 02), one IMMEDIATE transaction per
+/// Debounced last-accessed bumps, one IMMEDIATE transaction per
 /// batch: the write lock is taken up front, so a busy database fails within
 /// the connection's busy timeout instead of partway through. Day granularity
 /// is enough for LRU, so a row touched in the last `stale_after` seconds is
@@ -774,7 +775,7 @@ pub fn prunable(conn: &Connection, before: i64, now: i64) -> Result<Vec<ObjectBr
 
 /// Prune's delete: the rows [`prunable`] marked, in short batches, referrers
 /// before their references, so the cache is closed after every commit. The
-/// caller deletes the blobs afterwards: row first, blob second (spec 05).
+/// caller deletes the blobs afterwards: row first, blob second.
 pub fn delete_pruned(conn: &mut Connection, doomed: &[ObjectBrief]) -> Result<()> {
     for batch in referrers_first(conn, doomed)?.chunks(PRUNE_BATCH) {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -927,7 +928,7 @@ mod tests {
         );
 
         // ...but a self-edge must not count as a referrer keeping the object
-        // alive, or nothing would ever be evictable (spec 02).
+        // alive, or nothing would ever be evictable.
         assert!(
             evictable(&conn, 10, LATER)
                 .unwrap()
@@ -1339,7 +1340,7 @@ mod tests {
         let conn = open(path, true).unwrap();
         migrate(&conn).unwrap();
         drop(conn);
-        // The Puller cannot create them (spec 10), so the last close must not
+        // The Puller cannot create them, so the last close must not
         // remove them.
         for suffix in ["-wal", "-shm"] {
             assert!(

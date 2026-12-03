@@ -1,4 +1,4 @@
-# The systemd sandbox every garret unit runs in (spec 10-packaging). Each unit
+# The systemd sandbox every garret unit runs in. Each unit
 # adds only what is its own: user, writable paths, runtime directory.
 #
 # The watcher runs as root but needs no capability either: everything it
