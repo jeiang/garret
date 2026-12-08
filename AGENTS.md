@@ -22,13 +22,11 @@ the `garret` CLI, over SQLite + S3. Rust workspace under `crates/`.
   page that states it; `just docs` builds it and fails on a broken link.
 - **Gate before done**: run `just check` and `just test` before declaring
   work finished. When nix is available, `just e2e` too.
-- **Glossary terms**: use the terminology in [docs/glossary.md](docs/glossary.md)
-  (Object, Blob, Negotiation, Watcher Cursor, Quota, Eviction) in code and
-  docs.
+- **Glossary terms**: name things in code and docs as
+  [docs/glossary.md](docs/glossary.md) defines them.
 
 ## Reference
 
 - Documentation book: [docs/](docs/), indexed by
   [docs/SUMMARY.md](docs/SUMMARY.md); published at
   <https://garret.docs.jeiang.dev>
-- Glossary: [docs/glossary.md](docs/glossary.md)
