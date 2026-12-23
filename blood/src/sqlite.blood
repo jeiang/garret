@@ -29,6 +29,7 @@ pub shareable extern service C {
 
 pub const OK: i32 = 0
 pub const NOTFOUND: i32 = 12
+priv const BUSY: i32 = 5
 priv const ROW: i32 = 100
 priv const DONE: i32 = 101
 priv const TYPE_NULL: i32 = 5
@@ -47,6 +48,9 @@ pub struct Error {
     pub code: i32
     pub msg: str
 }
+
+/// Whether another connection held a lock past the busy timeout.
+pub fn Error.is_busy(e: Error) -> bool { e.code & 0xff == BUSY }
 
 /// One connection, used by one thread at a time.
 pub struct Db { priv raw: u64 }

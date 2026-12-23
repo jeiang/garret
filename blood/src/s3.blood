@@ -1,0 +1,132 @@
+/// S3: SigV4 signatures and the requests they authorize.
+namespace s3
+
+/// Where Blobs live, and the key pair that signs for them.
+pub struct Bucket {
+    /// `scheme://host[:port]`, as presigned URLs start.
+    origin: str
+    /// The `Host` header's value, which every signature covers.
+    host: str
+    /// The path in front of a key: `/`, or `/<bucket>/` with path-style addressing.
+    prefix: str
+    aws_region: str
+    key_id: str
+    secret: str
+}
+
+pub fn Bucket.new(cfg: config.S3, key_id: str, secret: str) -> Bucket fails { config.Error } {
+    let endpoint = cfg.endpoint_url.clone() ?? "https://s3.${cfg.aws_region}.amazonaws.com"
+    let url = http.parse_url(endpoint) catch { _ => fail config.Error { msg: "s3.endpoint_url is not a URL: $endpoint" } }
+    let scheme = if url.scheme is .Https { "https" } else { "http" }
+    let port = if url.port == http.default_port(url.scheme) { "" } else { ":${url.port}" }
+    let host = if cfg.path_style { "${url.host}$port" } else { "${cfg.bucket}.${url.host}$port" }
+    Bucket {
+        origin: "$scheme://$host",
+        host,
+        prefix: if cfg.path_style { "/${cfg.bucket}/" } else { "/" },
+        aws_region: cfg.aws_region.clone(),
+        key_id: key_id.clone(),
+        secret: secret.clone(),
+    }
+}
+
+/// SigV4's two spellings of one moment: `20261224T100000Z`, whose first eight bytes are the date.
+priv fn amz_date(t: std.time.Timestamp) -> str {
+    let dt = std.time.utc(t)
+    let out = std.bytes.Bytes.with_capacity(16)
+    push_digits(mut out, dt.date.year.to_u64(), 4)
+    push_digits(mut out, dt.date.month.to_u64(), 2)
+    push_digits(mut out, dt.date.day.to_u64(), 2)
+    out.push_byte('T')
+    push_digits(mut out, dt.time.hour.to_u64(), 2)
+    push_digits(mut out, dt.time.minute.to_u64(), 2)
+    push_digits(mut out, dt.time.second.to_u64(), 2)
+    out.push_byte('Z')
+    out.to_str() ?? ""
+}
+
+priv fn push_digits(mut out: std.bytes.Bytes, n: u64, width: u64) {
+    let unit: u64 = 1
+    for _ in 1..width { unit *= 10 }
+    while unit > 0 {
+        out.push_byte('0' + (n / unit % 10).to_u8())
+        unit /= 10
+    }
+}
+
+/// The key that signs everything in one region on one day.
+priv fn signing_key(bucket: Bucket, day: str) -> [u8; 32] {
+    let secret = "AWS4${bucket.secret}"
+    let k = std.crypto.hmac_sha256(secret, day)
+    k = std.crypto.hmac_sha256(k, bucket.aws_region)
+    k = std.crypto.hmac_sha256(k, "s3")
+    std.crypto.hmac_sha256(k, "aws4_request")
+}
+
+/// Presigns GETs. Everything but the key's path is fixed within one second, so it is built once a
+/// second and each URL then costs one SHA-256 and one HMAC.
+pub struct Presigner {
+    priv bucket: Bucket
+    priv ttl_secs: u64
+    priv second: i64 = std.i64.MIN
+    priv key: [u8; 32] = [0; 32]
+    /// The query string up to the signature.
+    priv query: str = ""
+    /// `AWS4-HMAC-SHA256\n<date>\n<scope>\n`.
+    priv preface: str = ""
+    priv scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn Presigner.new(bucket: Bucket, ttl_secs: u64) -> Presigner { Presigner { bucket: bucket.clone(), ttl_secs } }
+
+priv fn Presigner.tick(mut p: Presigner, now: std.time.Timestamp) {
+    let second = now.ns / 1_000_000_000
+    if second == p.second { return }
+    p.second = second
+    let date = amz_date(now)
+    let day = date[..8].clone()
+    let scope = "$day/${p.bucket.aws_region}/s3/aws4_request"
+    p.key = signing_key(p.bucket, day)
+    p.preface = "AWS4-HMAC-SHA256\n$date\n$scope\n"
+    p.query = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential="
+    std.enc.push_percent(mut p.query, "${p.bucket.key_id}/$scope", .Component)
+    p.query.push("&X-Amz-Date=$date&X-Amz-Expires=${p.ttl_secs}&X-Amz-SignedHeaders=host")
+}
+
+/// Appends a URL that GETs the key `dir` and `name` spell, valid for the presigner's lifetime from
+/// `now`. Every byte of it must be URL-safe, as Blob keys are.
+pub fn Presigner.push_url(mut p: Presigner, dir: str, name: [u8], now: std.time.Timestamp, mut out: std.bytes.Bytes) {
+    p.tick(now)
+    p.scratch.clear()
+    p.scratch.push_str("GET\n")
+    p.scratch.push_str(p.bucket.prefix)
+    p.scratch.push_str(dir)
+    p.scratch.push_bytes(name)
+    p.scratch.push_byte('\n')
+    p.scratch.push_str(p.query)
+    p.scratch.push_str("\nhost:")
+    p.scratch.push_str(p.bucket.host)
+    p.scratch.push_str("\n\nhost\nUNSIGNED-PAYLOAD")
+    let request = std.crypto.sha256(p.scratch)
+    p.scratch.clear()
+    p.scratch.push_str(p.preface)
+    push_hex(mut p.scratch, request)
+    let signature = std.crypto.hmac_sha256(p.key, p.scratch)
+    out.push_str(p.bucket.origin)
+    out.push_str(p.bucket.prefix)
+    out.push_str(dir)
+    out.push_bytes(name)
+    out.push_byte('?')
+    out.push_str(p.query)
+    out.push_str("&X-Amz-Signature=")
+    push_hex(mut out, signature)
+}
+
+priv const HEX: [u8; 16] = b"0123456789abcdef"
+
+priv fn push_hex(mut out: std.bytes.Bytes, digest: [u8]) {
+    for b in digest {
+        out.push_byte(HEX[b >> 4])
+        out.push_byte(HEX[b & 15])
+    }
+}

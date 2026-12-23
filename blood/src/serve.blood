@@ -1,0 +1,353 @@
+/// The HTTP/1.1 front both servers share. An event loop answers quick requests on its own thread and
+/// hands a connection whose request may block to a worker, which gives it back afterwards.
+namespace serve
+
+/// What happens to a connection after one of its requests.
+@derive(Copy, Eq)
+pub enum After {
+    /// The reply is written; the connection stays open if the client wants it.
+    Keep,
+    /// Nothing is written yet: a worker answers.
+    HandOff,
+}
+
+/// A client that sends no whole request head for this long is dropped, so idle connections cannot
+/// pin sockets.
+priv const HEAD_TIMEOUT_NS: u64 = 30_000_000_000
+/// How long an exiting loop waits for replies still being written.
+priv const DRAIN_NS: u64 = 10_000_000_000
+priv const SWEEP_NS: u64 = 1_000_000_000
+priv const READ_BYTES: u64 = 16_384
+/// Poll tokens past any connection slot.
+priv const PUBLIC: u64 = 0xffff_fff0
+priv const INTERNAL: u64 = 0xffff_fff1
+priv const STOP: u64 = 0xffff_fff2
+priv const RETURNED: u64 = 0xffff_fff3
+
+/// The replies of one turn, built in place.
+pub struct Reply {
+    pub tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The body of the reply being built; [[Reply.send]] empties it.
+    pub body: std.bytes.Bytes = std.bytes.Bytes.new()
+    date: http.DateCache = http.DateCache.new()
+    head_only: bool = false
+    close: bool = false
+}
+
+/// Writes the status line and `Date`. Header lines may follow before [[Reply.end]].
+pub fn Reply.begin(mut r: Reply, status: u16) needs { std.sys.Clock } {
+    r.tx.push_str(http.status_line(status))
+    r.tx.push_bytes(r.date.header(std.sys.Clock.wall()))
+}
+
+/// Ends the head and appends `body`, or only its length for a HEAD request.
+pub fn Reply.end(mut r: Reply) {
+    r.tx.push_str("Content-Length: ")
+    r.tx.push_u64(r.body.len())
+    r.tx.push_str(if r.close { "\r\nConnection: close\r\n\r\n" } else { "\r\n\r\n" })
+    if !r.head_only { r.tx.push_bytes(r.body) }
+    r.body.clear()
+}
+
+/// A whole reply with the body built so far. `headers` is empty or complete lines.
+pub fn Reply.send(mut r: Reply, status: u16, headers: str) needs { std.sys.Clock } {
+    r.begin(status)
+    r.tx.push_str(headers)
+    r.end()
+}
+
+/// A whole reply with a short text body.
+pub fn Reply.text(mut r: Reply, status: u16, body: str) needs { std.sys.Clock } {
+    r.body.clear()
+    r.body.push_str(body)
+    r.send(status, "Content-Type: text/plain; charset=utf-8\r\n")
+}
+
+/// A connection on loan to a worker: its socket, what it already sent, and the way back.
+pub linear struct Job {
+    fd: std.os.Fd
+    /// Starts at the head of the request to answer.
+    rx: std.bytes.Bytes
+    /// Replies to earlier requests, to be written first.
+    tx: std.bytes.Bytes
+    back: std.sync.Sink<Option<std.os.Fd>>
+    waker: std.sys.Waker
+}
+
+/// Gives the connection back to its loop, or closes it.
+pub fn Job.finish(move job: Job, keep: bool) needs { std.sys.Net } {
+    let Job { fd, back, waker, .. } = move job
+    let returned: Option<std.os.Fd> = if keep { .Some(fd) } else {
+        std.sys.Net.close_quiet(move fd)
+        .None
+    }
+    if move back.send(move returned) is .Err(refused) { drop_refused(move refused) }
+    waker.wake()
+    waker.release()
+    back.release()
+}
+
+priv fn drop_refused(move e: std.sync.SendError<Option<std.os.Fd>>) needs { std.sys.Net } {
+    match move e { .Full { item } | .Closed { item } => drop_fd(move item) }
+}
+
+priv fn drop_fd(move held: Option<std.os.Fd>) needs { std.sys.Net } {
+    if move held is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+/// One connection between turns. Most requests arrive whole and are answered whole, so `rx` and
+/// `tx` hold bytes only across a partial read or write.
+priv struct Conn {
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    scan: u64 = 0
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    /// When it last completed a read or write.
+    active_ns: u64 = 0
+    /// Close once `tx` is written.
+    closing: bool = false
+    /// Polled for room to write instead of for requests.
+    waiting: bool = false
+    internal: bool = false
+}
+
+/// One event loop's state. Slot `i` of `conns` is the connection polled as token `i`.
+priv struct Loop {
+    poller: std.sys.Poller
+    conns: Vec<Conn> = []
+    free: Vec<u64> = []
+    open: u64 = 0
+    /// Connections workers hold.
+    away: u64 = 0
+    now: u64 = 0
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    reply: Reply = Reply {}
+    draining: bool = false
+}
+
+/// The sockets a loop accepts from and the signal that stops it.
+pub struct Doors {
+    pub public: view std.os.Fd
+    /// The metrics listener, which one loop serves beside its own connections.
+    pub internal: Option<view std.os.Fd>
+    pub stop: std.os.BorrowedFd
+}
+
+/// Serves until the stop signal, then finishes open replies and returns. `on_request` answers a
+/// request from its bytes, its head and whether it came through the metrics listener.
+pub fn run(doors: Doors, jobs: std.sync.Channel<Job>, on_request: ([u8], http.RequestHead, bool, mut Reply) -> After from { on_request })
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc }
+    fails { std.sys.IoError }
+{
+    let lp = Loop { poller: std.sys.Poll.open()? }
+    defer { let _ = try std.sys.Poll.close(mut lp.poller) }
+    let waker = lp.poller.waker(std.sys.Token { raw: RETURNED })?
+    defer waker.release()
+    let fds = Vec.new_linear<Option<std.os.Fd>>()
+    defer { Vec.drain_with(move fds) { move fd => drop_fd(move fd) } }
+    let returned: std.sync.Channel<Option<std.os.Fd>> = std.sync.Channel.unbounded()
+    defer { returned.close_drain { move fd => drop_fd(move fd) } }
+    // Held for the loop's life: a channel closes with its last sink.
+    let back = returned.sink()
+    defer back.release()
+    let readable = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut lp.poller, doors.public.borrow(), std.sys.Token { raw: PUBLIC }, readable)?
+    if doors.internal is .Some(fd) { std.sys.Poll.register_fd(mut lp.poller, fd.borrow(), std.sys.Token { raw: INTERNAL }, readable)? }
+    std.sys.Poll.register_fd(mut lp.poller, doors.stop, std.sys.Token { raw: STOP }, readable)?
+    let events: Vec<std.sys.PollEvent> = []
+    let swept: u64 = 0
+    let drain_until = std.u64.MAX
+    loop {
+        if lp.draining && (lp.open + lp.away == 0 || lp.now >= drain_until) { break }
+        let _ = std.sys.Poll.wait(mut lp.poller, mut events, if lp.open == 0 && !lp.draining { .None } else { .Some(SWEEP_NS) })?
+        lp.now = std.sys.Clock.now()
+        for i in 0..events.len() {
+            let ev = events[i]
+            let slot = ev.token.raw
+            if slot < lp.conns.len() {
+                if ev.writable { flush(mut lp, mut fds, slot) }
+                if ev.readable { turn(mut lp, mut fds, slot, jobs, back, waker, on_request) }
+            } else if slot == PUBLIC {
+                accept(mut lp, mut fds, doors.public, false)
+            } else if slot == INTERNAL {
+                if doors.internal is .Some(fd) { accept(mut lp, mut fds, fd, true) }
+            } else if slot == RETURNED {
+                while move returned.try_recv() is .Ok(fd) {
+                    lp.away -= 1
+                    if move fd is .Some(open) { adopt(mut lp, mut fds, move open, false) }
+                }
+            } else if slot == STOP && !lp.draining {
+                lp.draining = true
+                drain_until = lp.now + DRAIN_NS
+                std.sys.Poll.deregister_fd(mut lp.poller, doors.stop)?
+                std.sys.Poll.deregister_fd(mut lp.poller, doors.public.borrow())?
+                // Refuses new clients at once; closing would wait for every loop to let go.
+                let _ = try std.os.Libc.shutdown(doors.public.borrow().raw_fd(), 2)
+            }
+        }
+        if lp.draining || lp.now - swept >= SWEEP_NS {
+            swept = lp.now
+            sweep(mut lp, mut fds)
+        }
+    }
+}
+
+/// Drops connections that stalled, and when draining those with no request under way.
+priv fn sweep(mut lp: Loop, mut fds: Vec<Option<std.os.Fd>>) needs { std.sys.Net, std.sys.Poll } {
+    for slot in 0..lp.conns.len() {
+        if fds[slot] is .None { continue }
+        let quiet = lp.conns[slot].rx.is_empty() && lp.conns[slot].tx.is_empty()
+        if lp.draining && quiet || lp.now - lp.conns[slot].active_ns >= HEAD_TIMEOUT_NS { close(mut lp, mut fds, slot) }
+    }
+}
+
+/// Takes one connection. Loops share the listener, so another may have won it.
+priv fn accept(mut lp: Loop, mut fds: Vec<Option<std.os.Fd>>, listener: std.os.Fd, internal: bool) needs { std.sys.Net, std.sys.Poll } {
+    if move (try std.sys.Net.accept_nonblocking(listener)) is .Ok(fd) { adopt(mut lp, mut fds, move fd, internal) }
+}
+
+priv fn adopt(mut lp: Loop, mut fds: Vec<Option<std.os.Fd>>, move fd: std.os.Fd, internal: bool) needs { std.sys.Net, std.sys.Poll } {
+    let slot = lp.free.pop() ?? fds.len_linear()
+    if slot == fds.len_linear() {
+        fds.push_linear(.None)
+        lp.conns.push(Conn {})
+    }
+    match (try std.sys.Poll.register_fd(mut lp.poller, fd.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))) {
+        .Ok(_) => {
+            lp.conns[slot] = Conn { active_ns: lp.now, internal }
+            lp.open += 1
+            drop_fd(std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .Some(fd)))
+        },
+        .Err(_) => {
+            lp.free.push(slot)
+            std.sys.Net.close_quiet(move fd)
+        },
+    }
+}
+
+/// Stops polling `slot` and gives its socket to the caller.
+priv fn detach(mut lp: Loop, mut fds: Vec<Option<std.os.Fd>>, slot: u64) -> Option<std.os.Fd> needs { std.sys.Poll } {
+    let held = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .None)
+    if held is .Some(fd) {
+        let _ = try std.sys.Poll.deregister_fd(mut lp.poller, fd.borrow())
+        lp.conns[slot] = Conn {}
+        lp.free.push(slot)
+        lp.open -= 1
+    }
+    held
+}
+
+priv fn close(mut lp: Loop, mut fds: Vec<Option<std.os.Fd>>, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    drop_fd(detach(mut lp, mut fds, slot))
+}
+
+priv fn is_retry(e: std.sys.IoError) -> bool { e.kind is .WouldBlock || e.is_interrupted() }
+
+/// What the requests in one read left to do.
+@derive(Copy, Eq)
+priv enum Fate { Wait, Close, HandOff }
+
+/// Reads once from `slot` and answers every request that has wholly arrived.
+priv fn turn(
+    mut lp: Loop, mut fds: Vec<Option<std.os.Fd>>, slot: u64,
+    jobs: std.sync.Channel<Job>, back: std.sync.Sink<Option<std.os.Fd>>, waker: std.sys.Waker,
+    on_request: ([u8], http.RequestHead, bool, mut Reply) -> After from { on_request },
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // A reply the client has not taken yet holds back its next request.
+    if lp.conns[slot].tx.len() > 0 { return }
+    let partial = !lp.conns[slot].rx.is_empty()
+    let rx = if partial { std.mem.take(mut lp.conns[slot].rx) } else { std.mem.take(mut lp.rx) }
+    let got: Result<u64, std.sys.IoError> = match fds[slot] {
+        .Some(fd) => try std.sys.Net.recv_upto(fd, mut rx, READ_BYTES),
+        .None => .Ok(0),
+    }
+    let used: u64 = 0
+    let fate = match got {
+        .Ok(0) => Fate.Close,
+        .Ok(_) => answer(mut lp, slot, rx, mut used, on_request),
+        .Err(e) => if is_retry(e) { Fate.Wait } else { Fate.Close },
+    }
+    if fate is .HandOff {
+        if move detach(mut lp, mut fds, slot) is .Some(fd) {
+            rx.consume(used)
+            lp.away += 1
+            let job = Job { fd, rx: std.mem.take(mut rx), tx: std.mem.take(mut lp.reply.tx), back: back.share(), waker: waker.share() }
+            if move jobs.send(move job) is .Err(refused) {
+                match move refused { .Full { item } | .Closed { item } => item.finish(false) }
+            }
+        }
+        return
+    }
+    if partial {
+        rx.consume(used)
+        lp.conns[slot].rx = rx
+    } else {
+        if used < rx.len() { lp.conns[slot].rx.push_bytes(rx.view_range(used, rx.len())) }
+        rx.clear()
+        lp.rx = rx
+    }
+    lp.conns[slot].closing = fate is .Close
+    lp.conns[slot].active_ns = lp.now
+    std.mem.swap(mut lp.conns[slot].tx, mut lp.reply.tx)
+    flush(mut lp, mut fds, slot)
+}
+
+/// Answers the requests at the start of `rx`, leaving in `used` how many bytes they took.
+priv fn answer(mut lp: Loop, slot: u64, rx: std.bytes.Bytes, mut used: u64, on_request: ([u8], http.RequestHead, bool, mut Reply) -> After from { on_request }) -> Fate needs { std.sys.Clock } {
+    loop {
+        let bytes = rx.view_range(used, rx.len())
+        match http.next_head(bytes, mut lp.conns[slot].scan, http.ConnLimits { max_head: 65536, max_headers: 100 }) {
+            .More => return .Wait,
+            .Refused { status, .. } => {
+                lp.reply.close = true
+                lp.reply.text(status, http.reason(status))
+                return .Close
+            },
+            .Whole { head, end } => {
+                lp.conns[slot].scan = 0
+                lp.reply.head_only = head.method is .Head
+                // A body nobody reads would be taken for the next request.
+                lp.reply.close = !head.keep_alive || head.minor == 0 || head.chunked || head.content_length > 0
+                if on_request(bytes, head, lp.conns[slot].internal, mut lp.reply) is .HandOff { return .HandOff }
+                used += end
+                if lp.reply.close { return .Close }
+            },
+        }
+    }
+}
+
+/// Writes what `slot` still owes, and waits for room when the socket is full.
+priv fn flush(mut lp: Loop, mut fds: Vec<Option<std.os.Fd>>, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    let owed = lp.conns[slot].tx.len()
+    let stalled = false
+    while lp.conns[slot].sent < owed && !stalled {
+        let wrote = match fds[slot] {
+            .Some(fd) => try std.sys.Net.send_from(fd, lp.conns[slot].tx, lp.conns[slot].sent),
+            .None => return,
+        }
+        match wrote {
+            .Ok(n) => { lp.conns[slot].sent += n },
+            .Err(e) => {
+                if !is_retry(e) { return close(mut lp, mut fds, slot) }
+                stalled = true
+            },
+        }
+    }
+    let was_waiting = lp.conns[slot].waiting
+    if stalled != was_waiting {
+        let want = std.sys.Interest.of(if stalled { .Writable } else { .Readable })
+        let armed = match fds[slot] {
+            .Some(fd) => try std.sys.Poll.modify_fd(mut lp.poller, fd.borrow(), std.sys.Token { raw: slot }, want),
+            .None => return,
+        }
+        if armed is .Err(_) { return close(mut lp, mut fds, slot) }
+        lp.conns[slot].waiting = stalled
+    }
+    if stalled { return }
+    lp.conns[slot].sent = 0
+    lp.conns[slot].active_ns = lp.now
+    if lp.conns[slot].closing { return close(mut lp, mut fds, slot) }
+    // The buffer goes back to the loop, so an idle connection holds none.
+    std.mem.swap(mut lp.conns[slot].tx, mut lp.reply.tx)
+    lp.reply.tx.clear()
+}

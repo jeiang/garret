@@ -1,0 +1,138 @@
+/// Process plumbing both servers share: logging, listeners and systemd readiness.
+namespace garret
+
+/// The C library calls `std` has no form for.
+pub shareable extern service Sys {
+    fn exit(code: i32) = "exit";
+    fn sendto(fd: i32, bytes: [u8], flags: i32, @ptr addr: [u8], len: u32) -> i64 fails { std.os.Errno } = "sendto";
+}
+
+/// Logs lines of `<time> <LEVEL> <message>` to stdout, from `min` up. Spans are not recorded.
+pub layer Stdout(min: std.log.Level): std.Log needs { std.sys.Stdio, std.sys.Clock } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level >= min }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        if level < min { return }
+        let line = "${std.time.format_rfc3339(std.sys.Clock.wall())} ${std.text.ascii_upper_str(level.as_str())} $msg\n"
+        let _ = try std.sys.Stdio.write_out(line)
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = open.into_parts() }
+}
+
+/// The level `RUST_LOG` names, or `info`. Per-target filters are not supported.
+pub fn log_level() -> std.log.Level needs { std.sys.Env } {
+    match std.sys.Env.var("RUST_LOG") ?? "" {
+        "trace" => .Trace,
+        "debug" => .Debug,
+        "warn" => .Warn,
+        "error" => .Error,
+        _ => .Info,
+    }
+}
+
+/// Ends the process at once, for a failure only the supervisor can do something about.
+pub fn die(msg: str) needs { Sys, std.Log } {
+    std.Log.error(msg)
+    Sys.exit(1)
+}
+
+/// The text of the config file named by the first argument.
+pub fn read_config(service: str) -> str needs { std.sys.Env, std.sys.Fs } fails { config.Error } {
+    let args = std.os.args()
+    if args.is_empty() { fail config.Error { msg: "usage: garret-$service <config.toml>" } }
+    std.sys.Fs.read_text(args[0]) catch {
+        std.Malformed { .. } => fail config.Error { msg: "config ${args[0]} is not UTF-8" },
+        std.sys.IoError { kind, .. } => fail config.Error { msg: "reading config ${args[0]}: $kind" },
+    }
+}
+
+/// The key pair from the config, or from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
+pub fn s3_credentials(cfg: config.S3) -> (str, str) needs { std.sys.Env } fails { config.Error } {
+    if cfg.access_key_id is .Some(id) && cfg.secret_access_key is .Some(secret) { return (id.clone(), secret.clone()) }
+    let .Some(id) = std.sys.Env.var("AWS_ACCESS_KEY_ID") else { fail config.Error { msg: "no S3 credentials: set s3.access_key_id or AWS_ACCESS_KEY_ID" } }
+    let .Some(secret) = std.sys.Env.var("AWS_SECRET_ACCESS_KEY") else { fail config.Error { msg: "no S3 credentials: set s3.secret_access_key or AWS_SECRET_ACCESS_KEY" } }
+    (id, secret)
+}
+
+/// Seconds since the epoch.
+pub fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// A non-blocking listener on `addr`, `ip:port`.
+pub fn bind(addr: str, name: str) -> std.os.Fd needs { std.sys.Net, std.Log } fails { config.Error } {
+    let at = std.sys.SocketAddr.parse(addr) catch { _ => fail config.Error { msg: "invalid $name listen address $addr" } }
+    let fd = std.sys.Net.listen(at, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1024 }) catch {
+        e => fail config.Error { msg: "binding $name listener $addr: $e" },
+    }
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail config.Error { msg: "binding $name listener $addr: $e" }
+        },
+    }
+    std.Log.info("$name listening on $addr")
+    fd
+}
+
+/// Tells systemd (`Type=notify`) the service is ready. Does nothing outside systemd.
+pub fn notify_ready() needs { Sys, std.sys.Env, std.sys.Net, std.sys.Clock, std.Log, std.os.Libc } {
+    let path = std.sys.Env.var("NOTIFY_SOCKET") ?? ""
+    if path.is_empty() { return }
+    // struct sockaddr_un: AF_UNIX, then the path; a leading @ names the abstract namespace.
+    let addr = std.bytes.Bytes.new()
+    addr.push_u16_le(1)
+    addr.push_str(path)
+    if path.starts_with("@") { addr.set(2, 0) } else { addr.push_byte(0) }
+    try {
+        let fd = std.os.from_raw(std.os.Libc.socket(1, std.os.SOCK_DGRAM, 0)?)
+        let sent = try Sys.sendto(fd.borrow().raw_fd(), b"READY=1", 0, addr, addr.len().to_u32())
+        std.sys.Net.close_quiet(move fd)
+        let _ = sent?
+    } catch { e => std.Log.warn("sd_notify READY failed: $e") }
+}
+
+/// Answers the metrics listener, which is internal: `/metrics` and `/healthz`.
+pub fn serve_internal(path: [u8], mut reply: serve.Reply) needs { Metrics, std.sys.Clock, std.sys.Fs } {
+    if path.eq(b"/metrics") {
+        Metrics.render(mut reply.body)
+        push_process_metrics(mut reply.body)
+        reply.send(200, "Content-Type: text/plain; version=0.0.4\r\n")
+    } else if path.eq(b"/healthz") {
+        reply.text(200, "ok")
+    } else {
+        reply.send(404, "")
+    }
+}
+
+/// The standard `process_*` metrics, read from `/proc` at each scrape. What cannot be read is left out.
+priv fn push_process_metrics(mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+    let stat = std.sys.Fs.read_text("/proc/self/stat") ?? ""
+    // The fields after the parenthesised command name, which may itself hold spaces.
+    let after = stat[(stat.rfind(")") ?? 0)..].clone()
+    let fields = after.split(" ")
+    if fields.len() > 13 {
+        let ticks = (std.num.parse_u64(fields[12]) ?? 0) + (std.num.parse_u64(fields[13]) ?? 0)
+        // USER_HZ is 100 on every Linux target.
+        out.push_str("# TYPE process_cpu_seconds_total gauge\nprocess_cpu_seconds_total ${ticks.to_f64() / 100.0}\n")
+    }
+    if proc_field("/proc/self/status", "VmRSS:") is .Some(kb) {
+        out.push_str("# TYPE process_resident_memory_bytes gauge\nprocess_resident_memory_bytes ${kb * 1024}\n")
+    }
+    if proc_field("/proc/self/limits", "Max open files") is .Some(max) {
+        out.push_str("# TYPE process_max_fds gauge\nprocess_max_fds $max\n")
+    }
+    if (try std.sys.Fs.list("/proc/self/fd")) is .Ok(open) {
+        out.push_str("# TYPE process_open_fds gauge\nprocess_open_fds ${open.len()}\n")
+    }
+}
+
+/// The first number after `label` in `path`.
+priv fn proc_field(path: str, label: str) -> Option<u64> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let at = text.find(label) ?? return .None
+    let rest = text[at + label.len()..].clone()
+    for word in rest.split(" ") {
+        let n: Option<u64> = try std.num.parse_u64(word.trim())
+        if n is .Some(_) { return n }
+    }
+    .None
+}

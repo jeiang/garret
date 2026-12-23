@@ -2,7 +2,7 @@ namespace db
 
 /// A migrated database in memory.
 priv fn memory() -> sqlite.Db needs { sqlite.C } fails { sqlite.Error } {
-    let db = open(":memory:", true)?
+    let db = connect(":memory:", true)?
     migrate(db)?
     db
 }

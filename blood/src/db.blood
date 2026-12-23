@@ -61,7 +61,7 @@ PRAGMA foreign_keys = ON;
 ///
 /// The `-wal` and `-shm` files stay on disk after the last connection closes, because the Puller's
 /// user cannot create files in the database directory and could not open it without them.
-pub fn open(path: str, create: bool) -> sqlite.Db needs { sqlite.C } fails { sqlite.Error } {
+pub fn connect(path: str, create: bool) -> sqlite.Db needs { sqlite.C } fails { sqlite.Error } {
     let db = sqlite.Db.open(path, create)?
     db.busy_timeout(5000)
     db.exec(PRAGMAS)?
@@ -84,18 +84,31 @@ pub fn migrate(db: sqlite.Db) needs { sqlite.C } fails { sqlite.Error } {
     }
 }
 
+/// Whether `path` holds a database the Pusher has finished migrating. An absent or still empty file
+/// is `false`; any other failure is final.
+pub fn is_migrated(path: str) -> bool needs { sqlite.C, std.sys.Fs } fails { sqlite.Error } {
+    let size = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        e => fail sqlite.Error { code: 0, msg: "$e" },
+    }
+    if size.len == 0 { return false }
+    let db = connect(path, false)?
+    defer db.close()
+    let st = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'objects'")?
+    defer st.close()
+    st.step()?
+}
+
 /// The Puller's pull path: one connection with its statements prepared. One thread owns it.
 pub struct Reader {
     priv db: sqlite.Db
     priv narinfo: sqlite.Stmt
     priv exists: sqlite.Stmt
-    /// Holds the `sigs` column while it is rendered.
-    priv sigs: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 /// Opens a [[Reader]] whose reads wait at most `budget_ms` on another connection's lock.
 pub fn Reader.open(path: str, budget_ms: u64) -> Reader needs { sqlite.C } fails { sqlite.Error } {
-    let db = open(path, false)?
+    let db = connect(path, false)?
     db.busy_timeout(budget_ms)
     // One statement for the row and its references: each statement costs its own read lock.
     let narinfo = db.prepare("SELECT store_path, file_hash, file_size, nar_hash, nar_size,
@@ -108,7 +121,7 @@ pub fn Reader.open(path: str, budget_ms: u64) -> Reader needs { sqlite.C } fails
 }
 
 pub fn Reader.close(move r: Reader) needs { sqlite.C } {
-    let Reader { db, narinfo, exists, .. } = move r
+    let Reader { db, narinfo, exists } = move r
     narinfo.close()
     exists.close()
     db.close()
@@ -122,12 +135,9 @@ pub fn Reader.exists(r: Reader, hash: [u8]) -> bool needs { sqlite.C } fails { s
 }
 
 /// Appends the Object's narinfo to `out` and answers when it was last accessed, or `.None` if the
-/// cache does not hold it.
-pub fn Reader.narinfo(mut r: Reader, hash: [u8], mut out: std.bytes.Bytes) -> Option<i64> needs { sqlite.C } fails { sqlite.Error } {
-    push_narinfo(r.narinfo, hash, mut r.sigs, mut out)?
-}
-
-priv fn push_narinfo(st: sqlite.Stmt, hash: [u8], mut sigs: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Option<i64> needs { sqlite.C } fails { sqlite.Error } {
+/// cache does not hold it. `scratch` is only room to work in.
+pub fn Reader.narinfo(r: Reader, hash: [u8], mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Option<i64> needs { sqlite.C } fails { sqlite.Error } {
+    let st: view sqlite.Stmt = r.narinfo
     defer st.reset()
     st.bind_text(1, hash)
     if !st.step()? { return .None }
@@ -148,9 +158,9 @@ priv fn push_narinfo(st: sqlite.Stmt, hash: [u8], mut sigs: std.bytes.Bytes, mut
     out.push_byte('\n')
     push_line(st, 6, "Deriver: ", mut out)
     push_line(st, 7, "CA: ", mut out)
-    sigs.clear()
-    st.push_text(8, mut sigs)
-    push_sigs(sigs, mut out)
+    scratch.clear()
+    st.push_text(8, mut scratch)
+    push_sigs(scratch, mut out)
     .Some(st.int(9))
 }
 
@@ -179,4 +189,18 @@ priv fn push_sigs(json: [u8], mut out: std.bytes.Bytes) {
         out.push_byte('\n')
         i += 1
     }
+}
+
+/// Sets `last_accessed_at` on every row of `hashes` that is staler than `stale_after` seconds.
+pub fn bump_last_accessed(db: sqlite.Db, hashes: [str], now: i64, stale_after: i64) needs { sqlite.C } fails { sqlite.Error } {
+    let st = db.prepare("UPDATE objects SET last_accessed_at = ?2 WHERE store_path_hash = ?1 AND last_accessed_at < ?2 - ?3")?
+    defer st.close()
+    db.immediate() {
+        for hash in hashes {
+            st.bind_text(1, hash)
+            st.bind_int(2, now)
+            st.bind_int(3, stale_after)
+            st.run()?
+        }
+    }?
 }
