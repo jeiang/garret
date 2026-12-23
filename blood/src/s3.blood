@@ -131,6 +131,337 @@ priv fn push_hex(mut out: std.bytes.Bytes, digest: [u8]) {
     }
 }
 
+/// A failed call, for the log: what was being done and what went wrong.
+@derive(Eq, Show)
+pub struct Error { pub msg: str }
+
+/// One bucket's requests: signed, timed, and retried where S3 allows it.
+pub struct Storage {
+    pub bucket: Bucket
+    priv pool: client.Pool
+    /// Deadline for one call with its retries, and for each attempt.
+    priv call_ns: u64
+    priv attempt_ns: u64
+    priv sign_payload: bool
+}
+
+pub fn Storage.new(cfg: config.S3, bucket: Bucket) -> Storage needs { std.sys.TlsRoots } fails { config.Error } {
+    let url = http.parse_url(bucket.origin) catch { _ => fail config.Error { msg: "s3.endpoint_url is not a URL: ${bucket.origin}" } }
+    let pool = client.Pool.new(url) catch { e => fail config.Error { msg: e.msg } }
+    let call_ns = cfg.operation_timeout_secs * 1_000_000_000
+    let attempt_ns = match cfg.operation_attempt_timeout_secs { .Some(secs) => secs * 1_000_000_000, .None => call_ns }
+    Storage { bucket: bucket.clone(), pool, call_ns, attempt_ns, sign_payload: cfg.sign_payload }
+}
+
+pub fn Storage.close(move s: Storage) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Storage { pool, .. } = move s
+    pool.close()
+}
+
+/// The S3 operations Garret calls, named as their metrics label them.
+@derive(std.Enum, Copy, Eq)
+priv enum Op {
+    @std.Name(text: "put") Put,
+    @std.Name(text: "create_mpu") CreateMpu,
+    @std.Name(text: "upload_part") UploadPart,
+    @std.Name(text: "complete_mpu") CompleteMpu,
+    @std.Name(text: "abort_mpu") AbortMpu,
+    @std.Name(text: "list") List,
+    @std.Name(text: "delete") Delete,
+}
+
+priv fn Op.hist(op: Op) -> garret.Hist {
+    match op { .Put => .S3Put, .CreateMpu => .S3CreateMpu, .UploadPart => .S3UploadPart, .CompleteMpu => .S3CompleteMpu, .AbortMpu => .S3AbortMpu, .List => .S3List, .Delete => .S3Delete }
+}
+
+/// What a request needs to be signed. `query` is canonical: names in order, values escaped, and a
+/// bare name spelled `name=`.
+priv struct Request {
+    op: Op
+    method: str
+    /// `""` for the bucket itself.
+    key: str
+    query: str = ""
+    /// Base64, for S3 to check the body against.
+    crc32: Option<str> = .None
+}
+
+priv const UNSIGNED: str = "UNSIGNED-PAYLOAD"
+priv const EMPTY_SHA256: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+/// The request's head, signed. `payload` is the hex SHA-256 of the body, or [[UNSIGNED]].
+priv fn request_head(b: Bucket, r: Request, payload: str, len: u64, now: std.time.Timestamp) -> std.bytes.Bytes {
+    let date = amz_date(now)
+    let day = date[..8].clone()
+    // With path-style addressing the bucket itself is `/<bucket>`, without the slash keys follow.
+    let path = if r.key.is_empty() && b.prefix.len() > 1 { b.prefix[..b.prefix.len() - 1].clone() } else { "${b.prefix}${r.key}" }
+    let signed = if r.crc32 is .Some(_) { "host;x-amz-checksum-crc32;x-amz-content-sha256;x-amz-date" } else { "host;x-amz-content-sha256;x-amz-date" }
+    let sum = match r.crc32 { .Some(crc) => "x-amz-checksum-crc32:$crc\n", .None => "" }
+    let canonical = "${r.method}\n$path\n${r.query}\nhost:${b.host}\n${sum}x-amz-content-sha256:$payload\nx-amz-date:$date\n\n$signed\n$payload"
+    let scope = "$day/${b.aws_region}/s3/aws4_request"
+    let to_sign = std.bytes.Bytes.new()
+    to_sign.push_str("AWS4-HMAC-SHA256\n$date\n$scope\n")
+    push_hex(mut to_sign, std.crypto.sha256(canonical))
+    let out = std.bytes.Bytes.new()
+    let mark = if r.query.is_empty() { "" } else { "?" }
+    out.push_str("${r.method} $path$mark${r.query} HTTP/1.1\r\nHost: ${b.host}\r\nContent-Length: $len\r\n")
+    if r.crc32 is .Some(crc) { out.push_str("x-amz-checksum-crc32: $crc\r\n") }
+    out.push_str("x-amz-content-sha256: $payload\r\nx-amz-date: $date\r\n")
+    out.push_str("Authorization: AWS4-HMAC-SHA256 Credential=${b.key_id}/$scope, SignedHeaders=$signed, Signature=")
+    push_hex(mut out, std.crypto.hmac_sha256(signing_key(b, day), to_sign))
+    out.push_str("\r\n\r\n")
+    out
+}
+
+/// Most tries for one call, the first included.
+priv const ATTEMPTS: u64 = 3
+priv const MAX_REPLY: u64 = 16_777_216
+
+/// Sends one signed request, again after a failure that may pass: no reply, or a 429 or 5xx. S3
+/// forbids sending a part twice, so an `UploadPart` gets one try.
+priv fn Storage.call(s: Storage, r: Request, body: [u8]) -> client.Reply
+    needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
+{
+    let started = std.sys.Clock.now()
+    let once = r.op is .UploadPart
+    let carries_blob = once || r.op is .Put
+    let payload = if carries_blob && !s.sign_payload { UNSIGNED } else if body.len() == 0 { EMPTY_SHA256 } else { std.enc.hex_str(std.crypto.sha256(body)) }
+    let tries: u64 = 0
+    let outcome: Result<client.Reply, client.Error> = loop {
+        tries += 1
+        let now = std.sys.Clock.now()
+        let deadline = std.num.min(started + s.call_ns, now + s.attempt_ns)
+        let head = request_head(s.bucket, r, payload, body.len(), std.sys.Clock.wall())
+        let reply = try s.pool.send(head, body, false, once, MAX_REPLY, deadline)
+        let passing = match reply { .Ok(got) => got.status == 429 || got.status >= 500, .Err(_) => true }
+        let pause = 50_000_000 << tries
+        if !passing || once || tries == ATTEMPTS || std.sys.Clock.now() + pause >= started + s.call_ns { break reply }
+        std.sys.Clock.sleep(std.time.nanos(pause))
+    }
+    garret.Metrics.observe(r.op.hist(), std.sys.Clock.now() - started)
+    let (kind, msg) = match move outcome {
+        .Ok(reply) => {
+            // S3 can answer 200 to a completion and report its failure in the body.
+            let refused = r.op is .CompleteMpu && std.bytes.find(reply.body, 0, reply.body.len(), b"<Error>") < reply.body.len()
+            if reply.is_ok() && !refused { return reply }
+            ("service", "S3 answered ${reply.status}${error_detail(reply)}")
+        },
+        .Err(e) => (match e.kind { .Timeout => "timeout", .Dispatch => "dispatch", .Response => "response" }, e.msg),
+    }
+    garret.Metrics.count("garret_s3_errors_total{operation=\"${r.op.name()}\",kind=\"$kind\"}")
+    let what = if r.key.is_empty() { "" } else { " ${r.key}" }
+    fail Error { msg: "S3 ${r.op.name()}$what: $msg" }
+}
+
+/// A body's CRC32 as `x-amz-checksum-crc32` spells it.
+priv fn crc32_of(body: [u8]) -> str {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_be(std.hash.crc32(body))
+    std.enc.base64_str(bytes, .Standard)
+}
+
+/// Stores `body` whole under `key`.
+pub fn Storage.put(s: Storage, key: str, body: [u8])
+    needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
+{
+    match (try s.call(Request { op: .Put, method: "PUT", key: key.clone(), crc32: .Some(crc32_of(body)) }, body)) {
+        .Ok(_) => {
+            garret.Metrics.add(.S3Puts, 1)
+            garret.Metrics.add(.S3Bytes, body.len())
+        },
+        .Err(e) => {
+            garret.Metrics.add(.S3PutFailures, 1)
+            fail e
+        },
+    }
+}
+
+/// Starts a multipart upload and answers its id.
+pub fn Storage.create_multipart(s: Storage, key: str) -> str
+    needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
+{
+    let reply = s.call(Request { op: .CreateMpu, method: "POST", key: key.clone(), query: "uploads=" }, b"")?
+    let id = element(reply.body.into_str_lossy(), "UploadId")
+    if id.is_empty() { fail Error { msg: "S3 returned no upload id for $key" } }
+    garret.Metrics.add(.MultipartStarted, 1)
+    id
+}
+
+/// Uploads one part and answers its ETag. Never called twice for one part.
+pub fn Storage.upload_part(s: Storage, key: str, upload_id: str, number: u64, body: [u8]) -> str
+    needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
+{
+    let started = std.sys.Clock.now()
+    let query = "partNumber=$number&uploadId="
+    std.enc.push_percent(mut query, upload_id, .Component)
+    let reply = s.call(Request { op: .UploadPart, method: "PUT", key: key.clone(), query, crc32: .Some(crc32_of(body)) }, body)?
+    let .Some(etag) = reply.header("etag") else { fail Error { msg: "S3 returned no ETag for part $number of $key" } }
+    garret.Metrics.add(.S3Parts, 1)
+    garret.Metrics.add(.S3Bytes, body.len())
+    garret.Metrics.observe(.S3Part, std.sys.Clock.now() - started)
+    etag
+}
+
+/// Turns the parts into the Blob. `etags[i]` is part `i + 1`'s.
+pub fn Storage.complete_multipart(s: Storage, key: str, upload_id: str, etags: [str])
+    needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
+{
+    let query = "uploadId="
+    std.enc.push_percent(mut query, upload_id, .Component)
+    let body = "<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+    for i in 0..etags.len() { body.push("<Part><PartNumber>${i + 1}</PartNumber><ETag>${escape_xml(etags[i])}</ETag></Part>") }
+    body.push("</CompleteMultipartUpload>")
+    let _ = s.call(Request { op: .CompleteMpu, method: "POST", key: key.clone(), query }, body)?
+    garret.Metrics.add(.MultipartCompleted, 1)
+}
+
+pub fn Storage.abort_multipart(s: Storage, key: str, upload_id: str)
+    needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
+{
+    let query = "uploadId="
+    std.enc.push_percent(mut query, upload_id, .Component)
+    let _ = s.call(Request { op: .AbortMpu, method: "DELETE", key: key.clone(), query }, b"")?
+}
+
+/// Keys per `DeleteObjects`, S3's limit.
+priv const DELETE_BATCH: u64 = 1000
+
+/// Deletes the keys. A 200 can still report keys that stayed: once every batch has been tried that
+/// fails the call, because their rows are already gone. A key S3 never had is not a failure.
+pub fn Storage.delete(s: Storage, keys: [str])
+    needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } fails { Error }
+{
+    let failed: u64 = 0
+    let first = ""
+    let from: u64 = 0
+    while from < keys.len() {
+        let to = std.num.min(from + DELETE_BATCH, keys.len())
+        let body = "<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Quiet>true</Quiet>"
+        for i in from..to { body.push("<Object><Key>${escape_xml(keys[i])}</Key></Object>") }
+        body.push("</Delete>")
+        let reply = s.call(Request { op: .Delete, method: "POST", key: "", query: "delete=", crc32: .Some(crc32_of(body)) }, body)?
+        let stayed: u64 = 0
+        for error in elements(reply.body.into_str_lossy(), "Error") {
+            let code = element(error, "Code")
+            if code == "NoSuchKey" { continue }
+            stayed += 1
+            let what = garret.log_safe("${element(error, "Key")} ($code: ${element(error, "Message")})")
+            std.Log.error("blob not deleted: $what")
+            if first.is_empty() { first = what }
+        }
+        garret.Metrics.add(.S3Deletes, (to - from).saturating_sub(stayed))
+        garret.Metrics.add(.S3DeleteFailures, stayed)
+        failed += stayed
+        from = to
+    }
+    if failed > 0 { fail Error { msg: "$failed blob(s) not deleted, first: $first" } }
+}
+
+/// One Blob in the bucket listing.
+@derive(Eq, Show)
+pub struct Blob {
+    /// The store path hash its key encodes.
+    pub hash: str
+    /// Seconds since S3 last modified it.
+    pub age_secs: i64
+    pub size: i64
+}
+
+/// Walks the bucket's `nar/` listing in key order.
+pub struct Lister {
+    priv token: str = ""
+    priv last_key: str = ""
+    priv done: bool = false
+}
+
+/// The hash a Blob key encodes, or `.None` for any key outside `nar/<hash>.nar.zst`.
+priv fn hash_of(key: str) -> Option<str> {
+    let suffix = garret.NAR_SUFFIX
+    if !key.starts_with("nar/") || !key.ends_with(suffix) || key.len() == 4 + suffix.len() { return .None }
+    .Some(key[4..key.len() - suffix.len()].clone())
+}
+
+/// The next page of Blobs, or `.None` once the bucket is listed. Whoever walks it merges it with the
+/// rows, so a listing out of order fails instead of misreading every key after it.
+pub fn Lister.next_page(mut l: Lister, s: Storage) -> Option<Vec<Blob>>
+    needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
+{
+    if l.done { return .None }
+    let query = ""
+    if !l.token.is_empty() {
+        query.push("continuation-token=")
+        std.enc.push_percent(mut query, l.token, .Component)
+        query.push("&")
+    }
+    query.push("list-type=2&prefix=nar%2F")
+    let xml = s.call(Request { op: .List, method: "GET", key: "", query }, b"")?.body.into_str_lossy()
+    .Some(read_page(mut l, xml, garret.unix_now())?)
+}
+
+/// The Blobs of one listing reply.
+priv fn read_page(mut l: Lister, xml: str, now: i64) -> Vec<Blob> fails { Error } {
+    let blobs: Vec<Blob> = []
+    for item in elements(xml, "Contents") {
+        let key = element(item, "Key")
+        if key <= l.last_key {
+            fail Error { msg: "bucket listing is not sorted: ${garret.log_safe(key)} came after ${garret.log_safe(l.last_key)}; the orphan sweep and fsck need ListObjectsV2 to return keys in lexicographic order" }
+        }
+        l.last_key = key.clone()
+        let .Some(hash) = hash_of(key) else { continue }
+        let size = std.num.parse_i64(element(item, "Size")) catch { _ => fail Error { msg: "listing blobs: no size for ${garret.log_safe(key)}" } }
+        blobs.push(Blob { hash, age_secs: age_of(element(item, "LastModified"), now), size })
+    }
+    l.token = element(xml, "NextContinuationToken")
+    l.done = l.token.is_empty()
+    // A truncated page with no token would end the walk early, and every row past it would look
+    // like one without a Blob.
+    if l.done && element(xml, "IsTruncated") == "true" { fail Error { msg: "listing blobs: truncated page without a continuation token" } }
+    blobs
+}
+
+/// Seconds since an S3 timestamp; zero when it is missing or in the future.
+priv fn age_of(at: str, now: i64) -> i64 {
+    let then = (std.time.parse_rfc3339(at) ?? return 0).ns / 1_000_000_000
+    std.num.max(now - then, 0)
+}
+
+/// An unfinished multipart upload.
+pub struct Pending {
+    pub hash: str
+    pub upload_id: str
+    pub age_secs: i64
+}
+
+/// Every unfinished multipart upload of a Blob.
+pub fn Storage.pending(s: Storage) -> Vec<Pending>
+    needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
+{
+    let out: Vec<Pending> = []
+    let now = garret.unix_now()
+    let (key_marker, id_marker) = ("", "")
+    loop {
+        let query = ""
+        if !key_marker.is_empty() {
+            query.push("key-marker=")
+            std.enc.push_percent(mut query, key_marker, .Component)
+            query.push("&upload-id-marker=")
+            std.enc.push_percent(mut query, id_marker, .Component)
+            query.push("&")
+        }
+        query.push("uploads=")
+        let xml = s.call(Request { op: .List, method: "GET", key: "", query }, b"")?.body.into_str_lossy()
+        for item in elements(xml, "Upload") {
+            let .Some(hash) = hash_of(element(item, "Key")) else { continue }
+            out.push(Pending { hash, upload_id: element(item, "UploadId"), age_secs: age_of(element(item, "Initiated"), now) })
+        }
+        if element(xml, "IsTruncated") != "true" { return out }
+        key_marker = element(xml, "NextKeyMarker")
+        id_marker = element(xml, "NextUploadIdMarker")
+        // Without a marker the next request would list the first page again, forever.
+        if key_marker.is_empty() { fail Error { msg: "listing multipart uploads: truncated page without a next marker" } }
+    }
+}
+
 /// What an S3 error reply says about itself, for the log: its error code and request id.
 pub fn error_detail(reply: client.Reply) -> str {
     let out = ""
@@ -140,9 +471,33 @@ pub fn error_detail(reply: client.Reply) -> str {
     out
 }
 
+/// The content of each `<name>` element of `xml`, in order. S3's replies nest no element inside
+/// another of its name and give these no attributes.
+priv fn elements(xml: str, name: str) -> Vec<str> {
+    let (open, close) = ("<$name>", "</$name>")
+    let out: Vec<str> = []
+    let at: u64 = 0
+    loop {
+        let from = std.bytes.find(xml, at, xml.len(), open) + open.len()
+        if from >= xml.len() { return out }
+        let to = std.bytes.find(xml, from, xml.len(), close)
+        if to == xml.len() { return out }
+        out.push(xml[from..to].clone())
+        at = to + close.len()
+    }
+}
+
 /// The text of the first `<name>` element of `xml`, or `""`.
 priv fn element(xml: str, name: str) -> str {
-    let from = (xml.find("<$name>") ?? return "") + name.len() + 2
-    let rest = xml[from..].clone()
-    rest[..rest.find("</$name>") ?? 0].clone()
+    let (open, close) = ("<$name>", "</$name>")
+    let from = std.bytes.find(xml, 0, xml.len(), open) + open.len()
+    if from >= xml.len() { return "" }
+    let to = std.bytes.find(xml, from, xml.len(), close)
+    if to == xml.len() { return "" }
+    let text = xml[from..to].clone()
+    if !text.contains("&") { return text }
+    // `&amp;` last, so an escaped ampersand cannot start another entity.
+    text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#34;", "\"").replace("&apos;", "'").replace("&#39;", "'").replace("&amp;", "&")
 }
+
+priv fn escape_xml(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }

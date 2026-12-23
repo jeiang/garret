@@ -1,0 +1,67 @@
+namespace inflight
+
+/// Runs `body` while `hash` is claimed for `kind`.
+priv fn holding(f: InFlight, hash: str, kind: Kind, body: () -> () from { body }) fails { Refused, Kind } {
+    let c = match kind { .Upload => f.claim(hash)?, .Delete => f.claim_delete(hash)? }
+    body()
+    f.release(move c)
+}
+
+/// What an upload of `hash` would be told now.
+priv fn upload(f: InFlight, hash: str) -> Option<Refused> {
+    match move (try f.claim(hash)) {
+        .Ok(c) => {
+            f.release(move c)
+            .None
+        },
+        .Err(why) => .Some(why),
+    }
+}
+
+/// What holds `hash` against a delete now.
+priv fn delete(f: InFlight, hash: str) -> Option<Kind> {
+    match move (try f.claim_delete(hash)) {
+        .Ok(c) => {
+            f.release(move c)
+            .None
+        },
+        .Err(held) => .Some(held),
+    }
+}
+
+test "one claim per path, and releasing it frees the path" {
+    let f = InFlight.new()
+    defer f.close()
+    holding(f, "a", .Upload) {
+        assert f.contains("a") && f.uploads() == 1
+        assert upload(f, "a") == .Some(.Uploading) && delete(f, "a") == .Some(.Upload)
+        assert upload(f, "b") is .None
+    }?
+    assert !f.contains("a") && f.uploads() == 0 && upload(f, "a") is .None
+}
+
+test "a deletion turns an upload away and does not count as one" {
+    let f = InFlight.new()
+    defer f.close()
+    holding(f, "a", .Delete) { assert upload(f, "a") == .Some(.Deleting) && delete(f, "a") == .Some(.Delete) && f.uploads() == 0 }?
+    assert upload(f, "a") is .None
+}
+
+test "quiescing refuses uploads but not deletes until the last quiesce ends" {
+    let f = InFlight.new()
+    defer f.close()
+    f.quiesced() {
+        f.quiesced() { assert upload(f, "a") == .Some(.Quiescing) }
+        assert f.is_quiescing() && upload(f, "a") == .Some(.Quiescing) && delete(f, "a") is .None
+    }
+    assert !f.is_quiescing() && upload(f, "a") is .None
+}
+
+test "a drain waits for uploads, not deletes, and gives up at its deadline" {
+    provide { std.sys.Host } {
+        let f = InFlight.new()
+        defer f.close()
+        holding(f, "a", .Delete) { assert f.drain(0) }?
+        holding(f, "a", .Upload) { assert !f.drain(std.sys.Clock.now() + 1) }?
+    }
+}

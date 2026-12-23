@@ -101,7 +101,7 @@ pub fn Verifier.check(v: Verifier, authorization: Option<str>) -> str
         v.verify(i, parts)?
     }
     let outcome = match verdict { .Ok(_) => "accepted", .Err(r) => r.outcome.clone() }
-    garret.Metrics.add_issuer("garret_auth_validations_total", label, "outcome", outcome)
+    garret.Metrics.count("garret_auth_validations_total{issuer=\"$label\",outcome=\"$outcome\"}")
     match move verdict {
         .Ok(subject) => subject,
         .Err(r) => {
@@ -152,7 +152,7 @@ priv fn Verifier.verify(v: Verifier, i: u64, parts: Vec<str>) -> str
     let cfg = v.issuers[i].cfg.clone()
     check_claims(cfg, claims, garret.unix_now().to_f64())?
     if authorize(cfg, claims) is .Some((gate, why)) {
-        garret.Metrics.add_issuer("garret_auth_unauthorized_total", cfg.issuer, "claim", gate)
+        garret.Metrics.count("garret_auth_unauthorized_total{issuer=\"${cfg.issuer}\",claim=\"$gate\"}")
         fail refuse("unauthorized", why)
     }
     "${cfg.issuer}#${claims.sub}"
@@ -211,7 +211,7 @@ priv fn fetch_if_due(issuer: Issuer) -> Option<str>
     let started = std.sys.Clock.now()
     if issuer.keys.with({ mut keys => started < keys.next_fetch_ns }) { return .None }
     let name = issuer.cfg.issuer.clone()
-    garret.Metrics.add_issuer("garret_jwks_refreshes_total", name, "", "")
+    garret.Metrics.count("garret_jwks_refreshes_total{issuer=\"$name\"}")
     let fetched = try fetch_keys(issuer.cfg, started + FETCH_NS)
     let now = std.sys.Clock.now()
     match move fetched {
@@ -220,7 +220,7 @@ priv fn fetch_if_due(issuer: Issuer) -> Option<str>
             .None
         },
         .Err(e) => {
-            garret.Metrics.add_issuer("garret_jwks_refresh_failures_total", name, "", "")
+            garret.Metrics.count("garret_jwks_refresh_failures_total{issuer=\"$name\"}")
             std.Log.warn("JWKS refresh for $name failed: ${e.msg}")
             issuer.keys.with { mut keys => keys.next_fetch_ns = now + MIN_REFRESH_NS }
             .Some(e.msg)

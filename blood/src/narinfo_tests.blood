@@ -1,0 +1,42 @@
+namespace narinfo
+
+priv fn test_key(seed: u8) -> Key fails { config.Error } {
+    let pair: Vec<u8> = []
+    for _ in 0..64 { pair.push(seed) }
+    Key.parse("test-1:${std.enc.base64_str(pair, .Standard)}\n")?
+}
+
+/// Its references are out of order, which must not matter.
+priv fn hello() -> db.Object {
+    db.Object { name: "hello-1.0", store_path: "/nix/store/${db.h("a")}-hello-1.0", nar_size: 4096, ..db.fixture("a", ["c", "b"]) }
+}
+
+test "a signature covers nix's fingerprint" {
+    let k = test_key(9)?
+    let text = "1;/nix/store/${db.h("a")}-hello-1.0;sha256:x;4096;/nix/store/${db.h("b")}-dep,/nix/store/${db.h("c")}-dep"
+    let sigs = sign(hello(), "/nix/store", [k.clone()])
+    assert sigs.len() == 1 && sigs[0].starts_with("test-1:") && verifies(k, sigs[0], text)
+    // RFC 8032's first test vector, as a nix key.
+    let rfc = Key.parse("rfc:nWGxne/9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2DXWpgBgrEKt9VL/tPJZAc6DuFy89qmIyWvAhpo9wdRGg==")?
+    assert rfc.public_key() == "rfc:11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
+}
+
+test "verify accepts its own signature and rejects tampering" {
+    let keys = [test_key(9)?]
+    let obj = hello()
+    obj.sigs = sign(obj, "/nix/store", keys)
+    assert verify(obj, "/nix/store", keys) && !verify(obj, "/nix/store", [test_key(8)?])
+    obj.nar_size += 1
+    assert !verify(obj, "/nix/store", keys)
+    obj.sigs = []
+    assert !verify(obj, "/nix/store", keys)
+}
+
+test "hashes normalise to the form nix signs over" {
+    // The sha256 of nothing, spelled three ways.
+    let want: Option<str> = .Some("sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73")
+    assert normalize_hash("sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=") == want
+    assert normalize_hash("sha256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=") == want
+    assert normalize_hash(want ?? "") == want
+    for bad in ["md5:abc", "sha256-not-base64!!", "sha256-YWJj", ""] { assert normalize_hash(bad) is .None }
+}

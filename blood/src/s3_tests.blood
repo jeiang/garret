@@ -20,3 +20,34 @@ test "presigned GET matches AWS's published example" {
     p.push_url("", b"test.txt", EXAMPLE_NOW, mut out)
     assert out.to_str()? == "https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
 }
+
+test "signed requests match AWS's published examples" {
+    // https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html
+    let lifecycle = Request { op: .List, method: "GET", key: "", query: "lifecycle=" }
+    let listing = Request { op: .List, method: "GET", key: "", query: "max-keys=2&prefix=J" }
+    assert request_head(example(), lifecycle, EMPTY_SHA256, 0, EXAMPLE_NOW).to_str()?.ends_with("Signature=fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543\r\n\r\n")
+    assert request_head(example(), listing, EMPTY_SHA256, 0, EXAMPLE_NOW).to_str()?.ends_with("Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7\r\n\r\n")
+}
+
+test "a path-style bucket is named without a trailing slash" {
+    let b = Bucket { prefix: "/garret/", ..example() }
+    assert request_head(b, Request { op: .List, method: "GET", key: "", query: "uploads=" }, EMPTY_SHA256, 0, EXAMPLE_NOW).to_str()?.starts_with("GET /garret?uploads= HTTP/1.1\r\n")
+    assert request_head(b, Request { op: .Put, method: "PUT", key: "nar/x" }, UNSIGNED, 3, EXAMPLE_NOW).to_str()?.starts_with("PUT /garret/nar/x HTTP/1.1\r\n")
+}
+
+priv fn listed(key: str, size: str) -> str {
+    "<Contents><Key>$key</Key><LastModified>2013-05-24T00:00:00.000Z</LastModified><Size>$size</Size></Contents>"
+}
+
+test "a listing is read page by page and must be sorted" {
+    let l = Lister {}
+    let first = read_page(mut l, "<R><IsTruncated>true</IsTruncated>${listed("nar/a.nar.zst", "5")}${listed("nar/other", "9")}<NextContinuationToken>a&amp;b</NextContinuationToken></R>", 1369353600 + 60)?
+    assert first == [Blob { hash: "a", age_secs: 60, size: 5 }] && l.token == "a&b" && !l.done
+    // In the future by our clock, so its age is zero.
+    let second = read_page(mut l, "<R><IsTruncated>false</IsTruncated>${listed("nar/p.nar.zst", "7")}</R>", 0)?
+    assert second == [Blob { hash: "p", age_secs: 0, size: 7 }] && l.done
+    assert (try read_page(mut l, listed("nar/b.nar.zst", "5"), 0)) is .Err(_)
+    let fresh = Lister {}
+    assert (try read_page(mut fresh, listed("nar/b.nar.zst", ""), 0)) is .Err(_)
+    assert (try read_page(mut fresh, "<IsTruncated>true</IsTruncated>", 0)) is .Err(_)
+}

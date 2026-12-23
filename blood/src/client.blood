@@ -43,8 +43,10 @@ priv struct Idle {
     since: u64
 }
 
-/// How long an idle connection is trusted to still be open at the other end.
+/// How long after its last use a connection is trusted to still be open at the other end, and how
+/// long for a request that must not be sent twice.
 priv const IDLE_NS: u64 = 20_000_000_000
+priv const IDLE_ONCE_NS: u64 = 1_000_000_000
 priv const IDLE_MAX: u64 = 64
 priv const CONNECT_NS: u64 = 5_000_000_000
 priv const READ_BYTES: u64 = 65_536
@@ -117,16 +119,16 @@ priv fn Pool.secure(p: Pool, move fd: std.os.Fd, deadline: u64) -> http.Socket
     }
 }
 
-/// Sends one request, `head` complete with its blank line, and reads the reply. A kept connection
-/// the server closed meanwhile shows up as a failure before any reply byte: that one request is
-/// sent again on a new connection.
-pub fn Pool.send(p: Pool, head: [u8], body: [u8], head_only: bool, max_reply: u64, deadline: u64) -> Reply
+/// Sends one request, `head` complete with its blank line, and reads the reply. A kept connection the
+/// server closed meanwhile shows up as a failure before any reply byte, and the request is sent again
+/// on a new connection, unless `once` says the server may never see it twice.
+pub fn Pool.send(p: Pool, head: [u8], body: [u8], head_only: bool, once: bool, max_reply: u64, deadline: u64) -> Reply
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
 {
-    while move p.take_idle() is .Some(socket) {
+    while move p.take_idle(if once { IDLE_ONCE_NS } else { IDLE_NS }) is .Some(socket) {
         let fresh = false
         let reply = try exchange(mut socket, head, body, head_only, max_reply, deadline, mut fresh)
-        if reply is .Err(_) && fresh {
+        if reply is .Err(_) && fresh && !once {
             socket.close_before(0)
             continue
         }
@@ -152,14 +154,19 @@ priv fn Pool.settle(p: Pool, move socket: http.Socket, move reply: Result<Reply,
     }
 }
 
-priv fn Pool.take_idle(p: Pool) -> Option<http.Socket> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+/// The connection used last, if that was within `fresh_ns`. Expired ones are closed on the way.
+priv fn Pool.take_idle(p: Pool, fresh_ns: u64) -> Option<http.Socket> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let now = std.sys.Clock.now()
     loop {
-        let conn = p.idle.with { mut idle => (try idle.pop_linear()).ok() }
+        let conn = p.idle.with { mut idle =>
+            let n = idle.len_linear()
+            let age = if n == 0 { 0 } else { now.saturating_sub(idle[n - 1].since) }
+            if n == 0 || age >= fresh_ns && age < IDLE_NS { Option<Idle>.None } else { (try idle.pop_linear()).ok() }
+        }
         match move conn {
             .None => return .None,
             .Some(Idle { socket, since }) => {
-                if now < since + IDLE_NS { return .Some(socket) }
+                if now.saturating_sub(since) < fresh_ns { return .Some(socket) }
                 socket.close_before(0)
             },
         }
@@ -265,7 +272,7 @@ pub fn get(url: str, headers: str, max_reply: u64, deadline: u64) -> Reply
     let port = if parsed.port == http.default_port(parsed.scheme) { "" } else { ":${parsed.port}" }
     let head = "GET ${parsed.target} HTTP/1.1\r\nHost: ${parsed.host}$port\r\n${headers}Connection: close\r\n\r\n"
     let pool = Pool.new(parsed)?
-    let reply = try pool.send(head, b"", false, max_reply, deadline)
+    let reply = try pool.send(head, b"", false, false, max_reply, deadline)
     pool.close()
     reply?
 }

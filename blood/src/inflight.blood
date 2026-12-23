@@ -1,0 +1,95 @@
+/// Which Objects are being uploaded or deleted right now. This lives in memory only, so a crash
+/// leaves nothing half-claimed, and the sweep consults it before it touches a path.
+namespace inflight
+
+/// What a path is claimed for. One claim per path at a time.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// An upload is storing the Blob; its row follows.
+    Upload,
+    /// GC, prune, the sweep or an operator is removing the Object. Held from before the row goes
+    /// until the Blob delete returns, so no upload writes a Blob the pending delete would remove.
+    Delete,
+}
+
+/// Why an upload claim was turned away.
+@derive(Copy, Eq, Show)
+pub enum Refused { Uploading, Deleting, Quiescing }
+
+priv struct State {
+    claims: Map<str, Kind>
+    uploads: u64
+    /// Repairs that want no new uploads; the gate is shut while there is one.
+    quiescers: u64
+}
+
+pub struct InFlight { priv state: Mutex<State> }
+
+/// A path held against every other upload and delete. It is linear: the compiler refuses code that
+/// can lose one, so no failure path wedges a store path.
+pub linear struct Claim { priv hash: str }
+
+pub fn InFlight.new() -> InFlight { InFlight { state: Mutex.new(State { claims: Map.new(), uploads: 0, quiescers: 0 }) } }
+pub fn InFlight.close(move f: InFlight) {
+    let InFlight { state } = move f
+    let _ = Mutex.into_inner(move state)
+}
+
+/// Claims a path for an upload. The quiesce gate is checked under the same lock, so no upload gets in
+/// that [[InFlight.drain]] cannot see.
+pub fn InFlight.claim(f: InFlight, hash: str) -> Claim fails { Refused } {
+    let refused = f.state.with { mut st =>
+        if st.quiescers > 0 { Option<Refused>.Some(.Quiescing) } else {
+            match take(mut st, hash, .Upload) {
+                .None => Option<Refused>.None,
+                .Some(.Upload) => Option<Refused>.Some(.Uploading),
+                .Some(.Delete) => Option<Refused>.Some(.Deleting),
+            }
+        }
+    }
+    if refused is .Some(why) { fail why }
+    Claim { hash: hash.clone() }
+}
+
+/// Claims a path for a delete, which the quiesce gate lets through. Fails with what holds the path.
+pub fn InFlight.claim_delete(f: InFlight, hash: str) -> Claim fails { Kind } {
+    if f.state.with({ mut st => take(mut st, hash, .Delete) }) is .Some(held) { fail held }
+    Claim { hash: hash.clone() }
+}
+
+/// Records a claim, or answers what already holds the path.
+priv fn take(mut st: State, hash: str, kind: Kind) -> Option<Kind> {
+    if st.claims.lookup(hash) is .Some(held) { return .Some(held) }
+    st.claims.insert(hash.clone(), kind)
+    if kind is .Upload { st.uploads += 1 }
+    .None
+}
+
+pub fn InFlight.release(f: InFlight, move c: Claim) {
+    let Claim { hash } = move c
+    f.state.with { mut st => if st.claims.remove(hash) is .Some(.Upload) { st.uploads -= 1 } }
+}
+
+pub fn Claim.hash(c: Claim) -> str { c.hash.clone() }
+
+pub fn InFlight.contains(f: InFlight, hash: str) -> bool { f.state.with { mut st => st.claims.contains(hash) } }
+pub fn InFlight.uploads(f: InFlight) -> u64 { f.state.with { mut st => st.uploads } }
+
+/// Whether new uploads are being refused. Only a hint, to answer early: [[InFlight.claim]] decides.
+pub fn InFlight.is_quiescing(f: InFlight) -> bool { f.state.with { mut st => st.quiescers > 0 } }
+
+/// Shuts the gate on new uploads while `body` runs. Nested calls keep it shut until the last ends.
+pub fn InFlight.quiesced<R>(f: InFlight, body: () -> R from { body } fails E) -> R fails E {
+    f.state.with { mut st => st.quiescers += 1 }
+    defer { f.state.with { mut st => st.quiescers -= 1 } }
+    body()?
+}
+
+/// Waits until no upload is running: `false` once `deadline` has passed.
+pub fn InFlight.drain(f: InFlight, deadline: u64) -> bool needs { std.sys.Clock } {
+    while f.uploads() > 0 {
+        if std.sys.Clock.now() >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    true
+}

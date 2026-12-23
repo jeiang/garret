@@ -22,6 +22,39 @@ pub enum Count {
     @std.Name(text: "garret_browse_requests_total{endpoint=\"pins\"}") BrowsePins,
     @std.Name(text: "garret_browse_auth_failures_total{reason=\"missing_bearer\"}") BrowseNoBearer,
     @std.Name(text: "garret_browse_auth_failures_total{reason=\"token_rejected\"}") BrowseRejected,
+    @std.Name(text: "garret_negotiation_missing_paths_total") MissingPaths,
+    @std.Name(text: "garret_uploads_accepted_total") UploadsAccepted,
+    @std.Name(text: "garret_uploads_shed_total") UploadsShed,
+    @std.Name(text: "garret_uploads_failed_total{reason=\"refused\"}") FailedRefused,
+    @std.Name(text: "garret_uploads_failed_total{reason=\"client_body\"}") FailedClientBody,
+    @std.Name(text: "garret_uploads_failed_total{reason=\"storage\"}") FailedStorage,
+    @std.Name(text: "garret_uploads_failed_total{reason=\"internal\"}") FailedInternal,
+    @std.Name(text: "garret_upload_skipped_total{reason=\"exists\"}") SkippedExists,
+    @std.Name(text: "garret_upload_skipped_total{reason=\"in-progress\"}") SkippedInProgress,
+    @std.Name(text: "garret_upload_skipped_total{reason=\"deleting\"}") SkippedDeleting,
+    @std.Name(text: "garret_upload_skipped_total{reason=\"quiescing\"}") SkippedQuiescing,
+    @std.Name(text: "garret_upload_slot_milliseconds_total") SlotMs,
+    @std.Name(text: "garret_upload_client_wait_milliseconds_total") ClientWaitMs,
+    @std.Name(text: "garret_upload_s3_part_wait_milliseconds_total") PartWaitMs,
+    @std.Name(text: "garret_s3_puts_total") S3Puts,
+    @std.Name(text: "garret_s3_put_failures_total") S3PutFailures,
+    @std.Name(text: "garret_s3_bytes_uploaded_total") S3Bytes,
+    @std.Name(text: "garret_s3_parts_total") S3Parts,
+    @std.Name(text: "garret_s3_multipart_started_total") MultipartStarted,
+    @std.Name(text: "garret_s3_multipart_completed_total") MultipartCompleted,
+    @std.Name(text: "garret_s3_multipart_aborted_total") MultipartAborted,
+    @std.Name(text: "garret_s3_deletes_total") S3Deletes,
+    @std.Name(text: "garret_s3_delete_failures_total") S3DeleteFailures,
+    @std.Name(text: "garret_gc_evicted_objects_total") GcObjects,
+    @std.Name(text: "garret_gc_evicted_bytes_total") GcBytes,
+    @std.Name(text: "garret_gc_candidates_exhausted_total") GcExhausted,
+    @std.Name(text: "garret_gc_failures_total{phase=\"pass\"}") GcPassFailed,
+    @std.Name(text: "garret_gc_failures_total{phase=\"sweep\"}") GcSweepFailed,
+    @std.Name(text: "garret_gc_orphans_deleted_total") OrphansDeleted,
+    @std.Name(text: "garret_gc_stale_multiparts_aborted_total") StaleAborted,
+    @std.Name(text: "garret_fsck_runs_total") FsckRuns,
+    @std.Name(text: "garret_fsck_rows_repaired_total{reason=\"dangling\"}") RepairedDangling,
+    @std.Name(text: "garret_fsck_rows_repaired_total{reason=\"size_mismatch\"}") RepairedMismatch,
 }
 
 /// Gauges. One that was never set is not exported.
@@ -29,6 +62,20 @@ pub enum Count {
 pub enum Gauge {
     @std.Name(text: "garret_http_requests_in_flight") RequestsInFlight,
     @std.Name(text: "garret_bump_queue_depth") BumpQueueDepth,
+    @std.Name(text: "garret_uploads_limit") UploadsLimit,
+    @std.Name(text: "garret_uploads_in_flight") UploadsInFlight,
+    @std.Name(text: "garret_in_flight_bytes_limit") BufferLimit,
+    @std.Name(text: "garret_in_flight_bytes") BufferBytes,
+    @std.Name(text: "garret_part_slots_limit") PartSlotsLimit,
+    @std.Name(text: "garret_gc_usage_bytes") GcUsage,
+    @std.Name(text: "garret_gc_quota_bytes") GcQuota,
+    @std.Name(text: "garret_gc_high_watermark_bytes") GcHigh,
+    @std.Name(text: "garret_gc_low_watermark_bytes") GcLow,
+    @std.Name(text: "garret_gc_last_success_timestamp") GcLastSuccess,
+    @std.Name(text: "garret_gc_last_sweep_timestamp_seconds") GcLastSweep,
+    @std.Name(text: "garret_fsck_findings{kind=\"dangling\"}") FsckDangling,
+    @std.Name(text: "garret_fsck_findings{kind=\"orphan\"}") FsckOrphans,
+    @std.Name(text: "garret_fsck_findings{kind=\"size_mismatch\"}") FsckMismatches,
     @std.Name(text: "process_start_time_seconds") StartTime,
 }
 
@@ -38,8 +85,28 @@ pub enum Hist {
     @std.Name(text: "garret_db_query_duration_seconds{query=\"get_object\"}") QueryObject,
     @std.Name(text: "garret_db_query_duration_seconds{query=\"exists\"}") QueryExists,
     @std.Name(text: "garret_db_query_duration_seconds{query=\"bump_flush\"}") QueryBump,
+    @std.Name(text: "garret_db_query_duration_seconds{query=\"missing\"}") QueryMissing,
+    @std.Name(text: "garret_db_query_duration_seconds{query=\"insert_object\"}") QueryInsert,
+    @std.Name(text: "garret_db_query_duration_seconds{query=\"evictable\"}") QueryEvictable,
+    @std.Name(text: "garret_db_query_duration_seconds{query=\"evict_object\"}") QueryEvict,
+    @std.Name(text: "garret_db_lock_wait_seconds{conn=\"pusher\"}") DbLockWait,
     @std.Name(text: "garret_presign_duration_seconds") Presign,
     @std.Name(text: "garret_s3_read_probe_duration_seconds") Probe,
+    @std.Name(text: "garret_s3_request_duration_seconds{operation=\"put\"}") S3Put,
+    @std.Name(text: "garret_s3_request_duration_seconds{operation=\"create_mpu\"}") S3CreateMpu,
+    @std.Name(text: "garret_s3_request_duration_seconds{operation=\"upload_part\"}") S3UploadPart,
+    @std.Name(text: "garret_s3_request_duration_seconds{operation=\"complete_mpu\"}") S3CompleteMpu,
+    @std.Name(text: "garret_s3_request_duration_seconds{operation=\"abort_mpu\"}") S3AbortMpu,
+    @std.Name(text: "garret_s3_request_duration_seconds{operation=\"list\"}") S3List,
+    @std.Name(text: "garret_s3_request_duration_seconds{operation=\"delete\"}") S3Delete,
+    @std.Name(text: "garret_s3_part_duration_seconds") S3Part,
+    @std.Name(text: "garret_upload_duration_seconds{outcome=\"accepted\"}") UploadAccepted,
+    @std.Name(text: "garret_upload_duration_seconds{outcome=\"failed\"}") UploadFailed,
+    @std.Name(text: "garret_upload_buffer_wait_seconds") BufferWait,
+    @std.Name(text: "garret_gc_pass_duration_seconds") GcPass,
+    @std.Name(text: "garret_upload_bytes") UploadBytes,
+    @std.Name(text: "garret_negotiation_batch_size") NegotiationBatch,
+    @std.Name(text: "garret_negotiation_missing_ratio") NegotiationRatio,
 }
 
 /// The route templates requests are labelled with; never a concrete path.
@@ -61,20 +128,26 @@ pub enum Route {
     @std.Name(text: "unmatched") Unmatched,
 }
 
-/// The buckets a histogram counts into, and the unit it observes.
+/// The buckets a histogram counts into, and the unit it observes: nanoseconds, bytes, paths, or
+/// thousandths of a ratio.
 @derive(Copy)
-priv enum Scale { Latency }
+priv enum Scale { Latency, Bytes, Batch, Ratio }
 
 priv const LATENCY_NS: [u64; 19] = [100_000, 250_000, 500_000, 1_000_000, 5_000_000, 10_000_000, 50_000_000, 100_000_000, 250_000_000, 500_000_000, 1_000_000_000, 2_500_000_000, 5_000_000_000, 10_000_000_000, 30_000_000_000, 60_000_000_000, 120_000_000_000, 300_000_000_000, 900_000_000_000]
 priv const LATENCY_LE: [str; 19] = ["0.0001", "0.00025", "0.0005", "0.001", "0.005", "0.01", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "30", "60", "120", "300", "900"]
+priv const BATCH: [u64; 10] = [1, 5, 10, 50, 100, 500, 1000, 2500, 5000, 10_000]
+priv const RATIO_MILLI: [u64; 9] = [0, 10, 50, 100, 250, 500, 750, 900, 1000]
+priv const RATIO_LE: [str; 9] = ["0", "0.01", "0.05", "0.1", "0.25", "0.5", "0.75", "0.9", "1"]
 
-priv fn Hist.scale(_h: Hist) -> Scale { .Latency }
+priv fn Hist.scale(h: Hist) -> Scale {
+    match h { .UploadBytes => .Bytes, .NegotiationBatch => .Batch, .NegotiationRatio => .Ratio, _ => .Latency }
+}
 
-priv fn Scale.buckets(s: Scale) -> u64 { match s { .Latency => LATENCY_NS.len() } }
-priv fn Scale.bound(s: Scale, i: u64) -> u64 { match s { .Latency => LATENCY_NS[i] } }
-priv fn Scale.label(s: Scale, i: u64) -> str { match s { .Latency => LATENCY_LE[i].clone() } }
+priv fn Scale.buckets(s: Scale) -> u64 { match s { .Latency => LATENCY_NS.len(), .Bytes => 18, .Batch => BATCH.len(), .Ratio => RATIO_MILLI.len() } }
+priv fn Scale.bound(s: Scale, i: u64) -> u64 { match s { .Latency => LATENCY_NS[i], .Bytes => 65_536 << i, .Batch => BATCH[i], .Ratio => RATIO_MILLI[i] } }
+priv fn Scale.label(s: Scale, i: u64) -> str { match s { .Latency => LATENCY_LE[i].clone(), .Ratio => RATIO_LE[i].clone(), _ => "${s.bound(i)}" } }
 /// Observed units in one exported unit.
-priv fn Scale.per_unit(s: Scale) -> f64 { match s { .Latency => 1e9 } }
+priv fn Scale.per_unit(s: Scale) -> f64 { match s { .Latency => 1e9, .Ratio => 1e3, _ => 1.0 } }
 
 priv const METHODS: u64 = 6
 priv const CLASSES: u64 = 5
@@ -96,16 +169,15 @@ pub struct Cells {
     priv shards: Vec<Atomic<u64>>
     priv width: u64
     priv gauges: Vec<Atomic<u64>>
-    /// Counters labelled with an issuer from the config, by exported name. They count requests that
-    /// verify a token, which cost far more than this lock.
-    priv issuers: Mutex<Map<str, u64>>
+    /// Counters whose labels are only known at run time, by exported name.
+    priv labelled: Mutex<Map<str, u64>>
 }
 
 pub fn Cells.new(threads: u64) -> Cells {
     let gauges = Vec.zeroed_atomic_u64(std.Variants.count<Gauge>())
     let unset: [Atomic<u64>] = gauges.view_of()
     for i in 0..unset.len() { unset[i].store(UNSET, .Relaxed) }
-    Cells { shards: Vec.zeroed_atomic_u64(threads * shard_cells()), width: threads, gauges, issuers: Mutex.new(Map.new()) }
+    Cells { shards: Vec.zeroed_atomic_u64(threads * shard_cells()), width: threads, gauges, labelled: Mutex.new(Map.new()) }
 }
 
 /// `method` as [[Metrics.request]] labels it: anything but the standard five is `OTHER`, so a client
@@ -118,8 +190,9 @@ priv const CLASS_NAMES: [str; 5] = ["1xx", "2xx", "3xx", "4xx", "5xx"]
 
 pub shareable service Metrics default Metrics.Null {
     fn add(c: Count, n: u64)
-    /// Adds one to `name{issuer="...",key="value"}`; an empty `key` leaves that label out.
-    fn add_issuer(name: str, issuer: str, key: str, value: str)
+    /// Adds one to `series`, a whole `name{label="value"}`. It takes a lock, so it is for what costs far
+    /// more than that; its labels must come from a bounded set, never from a request.
+    fn count(series: str)
     fn set(g: Gauge, value: i64)
     fn shift(g: Gauge, by: i64)
     fn observe(h: Hist, value: u64)
@@ -131,7 +204,7 @@ pub shareable service Metrics default Metrics.Null {
 
 pub layer Metrics.Null: Metrics {
     fn add(_c: Count, _n: u64) {}
-    fn add_issuer(_name: str, _issuer: str, _key: str, _value: str) {}
+    fn count(_series: str) {}
     fn set(_g: Gauge, _value: i64) {}
     fn shift(_g: Gauge, _by: i64) {}
     fn observe(_h: Hist, _value: u64) {}
@@ -140,18 +213,14 @@ pub layer Metrics.Null: Metrics {
 }
 
 priv fn Cells.close(move cells: Cells) {
-    let Cells { issuers, .. } = move cells
-    let _ = Mutex.into_inner(move issuers)
+    let Cells { labelled, .. } = move cells
+    let _ = Mutex.into_inner(move labelled)
 }
 
 pub layer Metrics.Live(move cells: Cells): Metrics {
     defer Cells.close(move cells)
     fn add(c: Count, n: u64) { cells.bump(c.tag(), n) }
-    fn add_issuer(name: str, issuer: str, key: str, value: str) {
-        let more = if key.is_empty() { "" } else { ",$key=\"$value\"" }
-        let series = "$name{issuer=\"$issuer\"$more}"
-        cells.issuers.with { mut counts => counts.insert(series.clone(), (counts.lookup(series) ?? 0) + 1) }
-    }
+    fn count(series: str) { cells.labelled.with { mut counts => counts.insert(series.clone(), (counts.lookup(series) ?? 0) + 1) } }
     fn set(g: Gauge, value: i64) {
         let gauges: [Atomic<u64>] = cells.gauges.view_of()
         gauges[g.tag()].store(value.to_u64(), .Relaxed)
@@ -232,7 +301,7 @@ priv fn Cells.render(cells: Cells, mut out: std.bytes.Bytes) {
         type_line(mut out, mut last, name, "counter")
         out.push_str("${c.name()} $n\n")
     }
-    let named = cells.issuers.with { mut counts => counts.entries() }
+    let named = cells.labelled.with { mut counts => counts.entries() }
     named.sort_by { a, b => a.0.cmp(b.0) }
     for (series, n) in named {
         let (name, _) = split_series(series)

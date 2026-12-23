@@ -1,0 +1,67 @@
+/// The signatures in a narinfo: signing keys, and the fingerprint nix checks them against. They are
+/// computed when an Object is stored, so the Puller does no signing.
+namespace narinfo
+
+/// A named ed25519 signing key.
+pub struct Key {
+    pub name: str
+    priv seed: [u8; 32]
+    priv public: [u8; 32]
+}
+
+/// Parses nix's secret-key format, `<name>:<base64 of the 64-byte key pair>`.
+pub fn Key.parse(text: str) -> Key fails { config.Error } {
+    let line = text.trim()
+    let at = line.find(":") ?? fail config.Error { msg: "malformed signing key: expected `name:base64`" }
+    let bytes = std.enc.base64_decode_vec(line[at + 1..], .Standard) ?? fail config.Error { msg: "signing key is not valid base64" }
+    if bytes.len() < 32 { fail config.Error { msg: "signing key is too short" } }
+    let seed = tls.array32(bytes[..32])
+    Key { name: line[..at].clone(), seed, public: std.crypto.ed25519_public(seed) }
+}
+
+/// The public half as `trusted-public-keys` spells it.
+pub fn Key.public_key(k: Key) -> str { "${k.name}:${std.enc.base64_str(k.public, .Standard)}" }
+
+/// Whether `sig` is this key's own signature of `text`.
+priv fn verifies(k: Key, sig: str, text: str) -> bool {
+    let at = sig.find(":") ?? return false
+    let bytes = std.enc.base64_decode_vec(sig[at + 1..], .Standard) ?? return false
+    sig[..at] == k.name && bytes.len() == 64 && std.crypto.ed25519_verify_bytes(k.public, text, bytes) is .Valid
+}
+
+/// What nix signs: full store paths, the references sorted. nix keeps them in a sorted set, so any
+/// other order fails as a bad signature.
+priv fn fingerprint(obj: db.Object, store_dir: str) -> str {
+    let refs: Vec<str> = []
+    for r in obj.references { refs.push("$store_dir/$r") }
+    refs.sort()
+    "1;${obj.store_path};${obj.nar_hash};${obj.nar_size};${std.text.join(refs, ",")}"
+}
+
+/// A signature by each key, so a rotation can run two at once.
+pub fn sign(obj: db.Object, store_dir: str, keys: [Key]) -> Vec<str> {
+    let text = fingerprint(obj, store_dir)
+    let out: Vec<str> = []
+    for k in keys { out.push("${k.name}:${std.enc.base64_str(std.crypto.ed25519_sign_bytes(k.seed, text), .Standard)}") }
+    out
+}
+
+/// Whether one of the Object's stored signatures verifies under one of `keys`. Check it before
+/// signing a stored row again: signing altered metadata would make the alteration genuine.
+pub fn verify(obj: db.Object, store_dir: str, keys: [Key]) -> bool {
+    let text = fingerprint(obj, store_dir)
+    for sig in obj.sigs {
+        for k in keys { if verifies(k, sig, text) { return true } }
+    }
+    false
+}
+
+/// `sha256:<nix-base32>`, the one spelling nix signs, for a sha256 hash in nix-base32 or base64
+/// (`nix path-info` reports `sha256-<base64>`). `.None` for anything else.
+pub fn normalize_hash(hash: str) -> Option<str> {
+    if !hash.starts_with("sha256:") && !hash.starts_with("sha256-") { return .None }
+    let digest = hash[7..].clone()
+    if digest.len() == 52 && garret.is_nix_base32(digest) { return .Some("sha256:$digest") }
+    let bytes = std.enc.base64_decode_vec(digest, .Standard) ?? return .None
+    if bytes.len() == 32 { .Some(garret.sha256_nix32(bytes)) } else { .None }
+}
