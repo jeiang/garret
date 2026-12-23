@@ -164,6 +164,7 @@
             openssl
             mdbook
             (python3.withPackages (ps: [ ps.pyjwt ps.cryptography ]))
+            (callPackage ./nix/blood.nix { })
           ];
         };
       });
