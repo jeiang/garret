@@ -14,8 +14,6 @@ pub enum After {
 /// A client that sends no whole request head for this long is dropped, so idle connections cannot
 /// pin sockets.
 priv const HEAD_TIMEOUT_NS: u64 = 30_000_000_000
-/// How long an exiting loop waits for replies still being written.
-priv const DRAIN_NS: u64 = 10_000_000_000
 priv const SWEEP_NS: u64 = 1_000_000_000
 priv const READ_BYTES: u64 = 16_384
 /// Room for a large bearer token.
@@ -135,6 +133,8 @@ pub struct Doors {
     /// The metrics listener, which one loop serves beside its own connections.
     pub internal: Option<view std.os.Fd>
     pub stop: std.os.BorrowedFd
+    /// How long an exiting loop waits for requests under way.
+    pub drain_ns: u64
 }
 
 /// Serves until the stop signal, then finishes open replies and returns. `on_request` answers a
@@ -182,7 +182,7 @@ pub fn run(doors: Doors, jobs: std.sync.Channel<Job>, on_request: ([u8], http.Re
                 }
             } else if slot == STOP && !lp.draining {
                 lp.draining = true
-                drain_until = lp.now + DRAIN_NS
+                drain_until = lp.now + doors.drain_ns
                 std.sys.Poll.deregister_fd(mut lp.poller, doors.stop)?
                 std.sys.Poll.deregister_fd(mut lp.poller, doors.public.borrow())?
                 // Refuses new clients at once; closing would wait for every loop to let go.
@@ -379,6 +379,8 @@ pub struct Call {
     head_bytes: std.bytes.Bytes
     body: Body
     wants_continue: bool
+    /// Time spent waiting for the client to send more of the body.
+    pub waited_ns: u64 = 0
     pub reply: Reply
 }
 
@@ -398,6 +400,9 @@ priv fn Waiter.ready(mut w: Waiter, fd: std.os.Fd, want: std.sys.InterestFlag, d
 
 /// The request's path, without its query.
 pub fn Call.path(c: Call) -> [u8] from { c } { http.path_bytes(c.head_bytes, c.head) }
+
+/// The request's query text, `""` when it has none.
+pub fn Call.query(c: Call) -> str { http.query_text(c.head_bytes, c.head) }
 
 /// The value of the first header named `name`.
 pub fn Call.header(c: Call, name: str) -> Option<str> {
@@ -455,7 +460,7 @@ pub fn Call.read_body(mut c: Call, mut waiter: Waiter, mut out: std.bytes.Bytes,
 }
 
 /// Receives at least one byte onto `into`.
-priv fn Call.receive(c: Call, mut waiter: Waiter, mut into: std.bytes.Bytes, max: u64, idle_ns: u64) -> u64
+priv fn Call.receive(mut c: Call, mut waiter: Waiter, mut into: std.bytes.Bytes, max: u64, idle_ns: u64) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { BodyError }
 {
     loop {
@@ -466,7 +471,9 @@ priv fn Call.receive(c: Call, mut waiter: Waiter, mut into: std.bytes.Bytes, max
             },
             .Err(e) => if !is_retry(e) { fail BodyError.Broken { why: "$e" } },
         }
-        let ready = waiter.ready(c.fd, .Readable, std.sys.Clock.now() + idle_ns) catch { e => fail BodyError.Broken { why: "$e" } }
+        let from = std.sys.Clock.now()
+        let ready = waiter.ready(c.fd, .Readable, from + idle_ns) catch { e => fail BodyError.Broken { why: "$e" } }
+        c.waited_ns += std.sys.Clock.now() - from
         if !ready { fail BodyError.Stalled }
     }
 }

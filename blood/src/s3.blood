@@ -374,6 +374,8 @@ pub struct Lister {
     priv done: bool = false
 }
 
+pub fn Lister.new() -> Lister { Lister {} }
+
 /// The hash a Blob key encodes, or `.None` for any key outside `nar/<hash>.nar.zst`.
 priv fn hash_of(key: str) -> Option<str> {
     let suffix = garret.NAR_SUFFIX

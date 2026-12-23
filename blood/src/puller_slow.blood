@@ -121,7 +121,7 @@ priv fn browse_request(server: Server, verifier: oidc.Verifier, mut call: serve.
     if !server.ready.load(.Acquire) { return send_text(mut call, 503, "database not ready") }
     let listing = Listing {}
     if route is .Objects {
-        listing = Listing.parse(http.query_text(call.head_bytes, call.head)) ?? return send_text(mut call, 400, "malformed query")
+        listing = Listing.parse(call.query()) ?? return send_text(mut call, 400, "malformed query")
     }
     garret.Metrics.add(match route {
         .Objects => .BrowseObjects,

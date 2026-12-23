@@ -1,0 +1,339 @@
+/// The Pusher's upload path: a NAR is checked against its claimed NarHash and NarSize as it streams
+/// to S3, and only a NAR that matches is signed.
+namespace pusher
+
+/// Largest zstd window accepted, what level 19 uses. The decoder holds up to two per upload.
+priv const MAX_WINDOW: u64 = 8_388_608
+/// Slack over zstd's worst case for the claimed NarSize: room for a few skippable or empty frames,
+/// never for a stream of padding.
+priv const COMPRESSED_SLACK: u64 = 65_536
+/// Largest preamble accepted. Real ones are a few KiB of JSON.
+priv const MAX_PREAMBLE: u64 = 1_048_576
+/// Body bytes read, checked and stored at a time while they are still in the CPU's cache.
+priv const READ_BYTES: u64 = 262_144
+
+/// Why an upload was not stored.
+@derive(Eq, Show)
+priv enum Failure {
+    /// The request itself is wrong; sending it again cannot help.
+    Refused { why: str },
+    /// The sender stalled or went away mid-body.
+    ClientBody { why: str },
+    Storage { why: str },
+    Internal { why: str },
+}
+
+/// The JSON metadata in front of an uploaded NAR.
+@derive(std.Json)
+priv struct Preamble {
+    store_path: str
+    nar_hash: str
+    nar_size: i64
+    /// Full store paths.
+    references: Vec<str>
+    deriver: Option<str>
+    ca: Option<str>
+}
+
+/// Turns a preamble into the unsigned Object it claims. Every field ends up in the database, the
+/// narinfo or the signed fingerprint, so each must be what nix itself would write: the store path is
+/// exactly `<store_dir>/<hash>-<name>` for the URL's hash, references and the deriver are store
+/// paths, and `ca`, which is printed as it is and not signed, is one line.
+priv fn claimed_object(hash: str, p: Preamble, store_dir: str, subject: str) -> db.Object fails { Failure } {
+    let base = garret.store_basename(p.store_path, store_dir) ?? ""
+    if !base.starts_with("$hash-") { fail Failure.Refused { why: "store path ${std.json.encode(p.store_path)} is not $store_dir/$hash-<name>" } }
+    let references: Vec<str> = []
+    for r in p.references { references.push(basename_of(r, "reference", store_dir)?) }
+    references.sort()
+    let deriver: Option<str> = match p.deriver { .Some(d) => .Some(basename_of(d, "deriver", store_dir)?), .None => .None }
+    if p.ca is .Some(ca) && (ca.contains("\n") || ca.contains("\r")) { fail Failure.Refused { why: "ca ${std.json.encode(ca)} is not a single line" } }
+    let .Some(nar_hash) = narinfo.normalize_hash(p.nar_hash) else { fail Failure.Refused { why: "nar_hash ${std.json.encode(p.nar_hash)} is not a sha256 hash" } }
+    if p.nar_size < 0 { fail Failure.Refused { why: "nar_size is negative" } }
+    db.Object {
+        store_path_hash: hash.clone(), store_path: p.store_path.clone(), name: base[33..].clone(), nar_hash, nar_size: p.nar_size,
+        file_hash: .None, file_size: 0, deriver, ca: p.ca.clone(), references, sigs: [], pushed_by: .Some(subject.clone()),
+    }
+}
+
+priv fn basename_of(path: str, what: str, store_dir: str) -> str fails { Failure } {
+    garret.store_basename(path, store_dir) ?? fail Failure.Refused { why: "$what ${std.json.encode(path)} is not a store path in $store_dir" }
+}
+
+/// The most compressed bytes an honest push of a `nar_size`-byte NAR can send: zstd's worst case
+/// plus [[COMPRESSED_SLACK]].
+priv fn max_compressed(nar_size: u64) -> u64 {
+    let margin = if nar_size < 131_072 { (131_072 - nar_size) >> 11 } else { 0 }
+    nar_size.saturating_add((nar_size >> 8) + margin + COMPRESSED_SLACK)
+}
+
+/// Decompresses and hashes a NAR as it passes, and refuses it once it cannot match its claim.
+priv struct Check {
+    decoder: std.compress.zstd.Decoder
+    hash: std.crypto.Sha256
+    nar_hash: str
+    nar_size: u64
+    compressed: u64 = 0
+    max: u64
+}
+
+priv fn new_check(nar_hash: str, nar_size: u64) -> Check {
+    // The size cap stops a decompression bomb at the claim.
+    let decoder = std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions.strict_window(nar_size, MAX_WINDOW))
+    Check { decoder, hash: std.crypto.Sha256.new(), nar_hash: nar_hash.clone(), nar_size, max: max_compressed(nar_size) }
+}
+
+priv fn feed(mut c: Check, chunk: [u8]) fails { Failure } {
+    // Counted before decoding: input that decodes to nothing would pass the NarSize check and still
+    // be stored.
+    c.compressed += chunk.len()
+    if c.compressed > c.max {
+        fail Failure.Refused { why: "compressed body exceeds ${c.max} bytes, the zstd bound for the claimed NarSize ${c.nar_size}" }
+    }
+    decode(mut c.decoder, mut c.hash, chunk) catch {
+        std.compress.zstd.Error.OutputTooLarge => fail Failure.Refused { why: "NAR is larger than its claimed NarSize ${c.nar_size}" },
+        e => fail Failure.Refused { why: "NAR is not a valid zstd stream: $e" },
+    }
+}
+
+priv fn decode(mut decoder: std.compress.zstd.Decoder, mut hash: std.crypto.Sha256, chunk: [u8]) fails { std.compress.zstd.Error } {
+    let _ = decoder.drain_with(chunk, 0) { bytes => hash.update(bytes) }?
+}
+
+/// Ends the check: succeeds only for a NAR that is exactly what was claimed.
+priv fn finish(mut c: Check) fails { Failure } {
+    // Every chunk was drained as it was fed, so nothing is left to hash.
+    let size = c.decoder.finish_with_reuse() { _ => () } catch { _ => fail Failure.Refused { why: "NAR stream ended mid-frame" } }
+    if size != c.nar_size { fail Failure.Refused { why: "NarSize is $size, not the claimed ${c.nar_size}" } }
+    let hash = garret.sha256_nix32(c.hash.finish())
+    if hash != c.nar_hash { fail Failure.Refused { why: "NarHash is $hash, not the claimed ${c.nar_hash}" } }
+}
+
+/// Bytes one permit of the [[Budget]] stands for.
+priv const PERMIT: u64 = 16_384
+
+/// Bounds the memory of all upload buffers together.
+pub struct Budget {
+    permits: std.sync.Semaphore
+    total: u64
+}
+
+/// Memory taken from the [[Budget]]. It is linear, so every path gives it back.
+pub linear struct Buffer {
+    bytes: std.bytes.Bytes
+    permits: u64
+}
+
+pub fn Budget.new(max_bytes: u64) -> Budget {
+    let total = max_bytes / PERMIT
+    Budget { permits: std.sync.Semaphore.new(total), total }
+}
+
+/// Waits until `bytes` more fit in the budget.
+pub fn Budget.take(b: Budget, bytes: u64) -> Buffer needs { garret.Metrics, std.sys.Clock } {
+    let permits = std.num.min((bytes + PERMIT - 1) / PERMIT, b.total)
+    let from = std.sys.Clock.now()
+    b.permits.acquire(permits)
+    garret.Metrics.observe(.BufferWait, std.sys.Clock.now() - from)
+    garret.Metrics.shift(.BufferBytes, (permits * PERMIT).to_i64())
+    Buffer { bytes: std.bytes.Bytes.with_capacity(bytes), permits }
+}
+
+pub fn Budget.give(b: Budget, move buffer: Buffer) needs { garret.Metrics } {
+    let Buffer { permits, .. } = move buffer
+    garret.Metrics.shift(.BufferBytes, -(permits * PERMIT).to_i64())
+    b.permits.release(permits)
+}
+
+/// One part on its way to S3, for a sender thread.
+pub linear struct Part {
+    key: str
+    upload_id: str
+    number: u64
+    buffer: Buffer
+    back: std.sync.Sink<Sent>
+}
+
+/// Gives back what a part holds, unsent.
+priv fn drop_part(budget: Budget, move part: Part) needs { garret.Metrics } {
+    let Part { buffer, back, .. } = move part
+    budget.give(move buffer)
+    back.release()
+}
+
+/// What became of a part.
+pub struct Sent {
+    number: u64
+    etag: Result<str, s3.Error>
+}
+
+/// Uploads parts until the channel closes. A part's memory goes back to the budget as soon as S3 has
+/// it, whether or not its upload is waiting for that.
+priv fn send_parts(server: Server) needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } {
+    while move (try server.parts.recv()) is .Ok(part) {
+        let Part { key, upload_id, number, buffer, back } = move part
+        let etag = try server.storage.upload_part(key, upload_id, number, buffer.bytes)
+        server.budget.give(move buffer)
+        let _ = back.send(Sent { number, etag })
+        back.release()
+    }
+}
+
+/// Reads the body into `into` until it holds `cap` bytes, checking each read: `true` once the body
+/// has ended.
+priv fn fill(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, mut into: std.bytes.Bytes, cap: u64, mut nar: Check) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure }
+{
+    while into.len() < cap {
+        let from = into.len()
+        let got = read_some(server, mut call, mut waiter, mut into, std.num.min(cap - from, READ_BYTES))?
+        if got == 0 { return true }
+        feed(mut nar, into.view_range(from, from + got))?
+    }
+    call.body_done()
+}
+
+priv fn read_some(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, mut into: std.bytes.Bytes, max: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure }
+{
+    let idle_secs = server.cfg.limits.body_idle_timeout_secs
+    call.read_body(mut waiter, mut into, max, idle_secs * 1_000_000_000) catch {
+        serve.BodyError.Stalled => fail Failure.ClientBody { why: "upload body stalled: nothing received for ${idle_secs}s" },
+        serve.BodyError.Broken { why } => fail Failure.ClientBody { why: "reading request body: $why" },
+    }
+}
+
+/// Splits the length-prefixed preamble off the front of the body, leaving in `rest` what followed it.
+priv fn read_preamble(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, mut rest: std.bytes.Bytes) -> Preamble
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure }
+{
+    loop {
+        if rest.len() >= 4 {
+            let len = std.bytes.load_u32_le(rest, 0).to_u64()
+            if len > MAX_PREAMBLE { fail Failure.Refused { why: "preamble length is implausible" } }
+            if rest.len() >= 4 + len {
+                let preamble = std.json.decode_bytes<Preamble>(rest.view_range(4, 4 + len)) catch { e => fail Failure.Refused { why: "bad preamble: ${garret.log_safe(e.format())}" } }
+                rest.consume(4 + len)
+                return preamble
+            }
+        }
+        if read_some(server, mut call, mut waiter, mut rest, COMPRESSED_SLACK)? == 0 { fail Failure.Refused { why: "body ended before the preamble was complete" } }
+    }
+}
+
+/// Stores the NAR under `key` while checking it, and answers its stored size. `start` is what arrived
+/// with the preamble. Nothing is committed unless the check passes.
+priv fn store_nar(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, key: str, start: [u8], mut nar: Check) -> u64
+    needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } fails { Failure }
+{
+    // One byte over the bound, so a body past it is refused instead of taken for a whole one. A small
+    // NAR takes only what it can use of the budget.
+    let room = std.num.min(nar.max + 1, server.cfg.limits.part_size)
+    let buffer = server.budget.take(room)
+    buffer.bytes.push_bytes(start)
+    let ended = try {
+        feed(mut nar, start)?
+        fill(server, mut call, mut waiter, mut buffer.bytes, room, mut nar)?
+    }
+    if ended == .Ok(false) { return store_multipart(server, mut call, mut waiter, key, move buffer, mut nar)? }
+    let stored = try {
+        let _ = ended?
+        finish(mut nar)?
+        server.storage.put(key, buffer.bytes) catch { e => fail Failure.Storage { why: e.msg } }
+    }
+    server.budget.give(move buffer)
+    stored?
+    nar.compressed
+}
+
+/// An open multipart upload and its parts under way.
+priv struct Multipart {
+    key: str
+    upload_id: str
+    done: std.sync.Channel<Sent>
+    /// Held for the upload's life: a channel closes with its last sink.
+    back: std.sync.Sink<Sent>
+    /// By part number; `""` until S3 has the part.
+    etags: Vec<str> = []
+    in_flight: u64 = 0
+    /// The first part that failed.
+    fault: Option<str> = .None
+    waited_ns: u64 = 0
+}
+
+/// Hands a part to a sender.
+priv fn Multipart.send(mut m: Multipart, server: Server, move buffer: Buffer) needs { garret.Metrics } {
+    m.etags.push("")
+    m.in_flight += 1
+    let part = Part { key: m.key.clone(), upload_id: m.upload_id.clone(), number: m.etags.len(), buffer, back: m.back.share() }
+    if move server.parts.send(move part) is .Err(refused) {
+        // Only a closed channel refuses, and it stays open while anything serves.
+        match move refused { .Full { item } | .Closed { item } => drop_part(server.budget, move item) }
+        m.in_flight -= 1
+        m.fault = .Some("the server is stopping")
+    }
+}
+
+/// Waits for one part to finish.
+priv fn Multipart.collect(mut m: Multipart) needs { std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    let sent = try m.done.recv()
+    m.waited_ns += std.sys.Clock.now() - from
+    m.in_flight -= 1
+    match sent {
+        .Ok(Sent { number, etag: .Ok(tag) }) => { m.etags[number - 1] = tag.clone() },
+        .Ok(Sent { etag: .Err(e), .. }) => if m.fault is .None { m.fault = .Some(e.msg.clone()) },
+        .Err(_) => if m.fault is .None { m.fault = .Some("the part senders are gone") },
+    }
+}
+
+/// Reads and sends the rest of the parts; `first` is full. A part is never buffered before it may be
+/// sent, so one NAR holds at most `max_parts_in_flight` of them.
+priv fn send_all(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, mut m: Multipart, move first: Buffer, mut nar: Check)
+    needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure }
+{
+    m.send(server, move first)
+    let ended = false
+    while !ended {
+        while m.in_flight >= server.cfg.limits.max_parts_in_flight { m.collect() }
+        if m.fault is .Some(why) { fail Failure.Storage { why: why.clone() } }
+        let buffer = server.budget.take(server.cfg.limits.part_size)
+        let filled = try fill(server, mut call, mut waiter, mut buffer.bytes, server.cfg.limits.part_size, mut nar)
+        let checked = try {
+            ended = filled?
+            if ended { finish(mut nar)? }
+        }
+        if checked is .Ok(_) && !buffer.bytes.is_empty() { m.send(server, move buffer) } else { server.budget.give(move buffer) }
+        checked?
+    }
+    while m.in_flight > 0 { m.collect() }
+    if m.fault is .Some(why) { fail Failure.Storage { why: why.clone() } }
+}
+
+priv fn store_multipart(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, key: str, move first: Buffer, mut nar: Check) -> u64
+    needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } fails { Failure }
+{
+    let upload_id = server.storage.create_multipart(key) catch {
+        e => {
+            server.budget.give(move first)
+            fail Failure.Storage { why: e.msg }
+        },
+    }
+    let done: std.sync.Channel<Sent> = std.sync.Channel.unbounded()
+    let m = Multipart { key: key.clone(), upload_id, back: done.sink(), done }
+    let stored = try {
+        send_all(server, mut call, mut waiter, mut m, move first, mut nar)?
+        server.storage.complete_multipart(key, m.upload_id, m.etags) catch { e => fail Failure.Storage { why: e.msg } }
+    }
+    if stored is .Err(_) {
+        // Parts already sent finish first: one landing after the abort would bring back what it freed.
+        while m.in_flight > 0 { m.collect() }
+        garret.Metrics.add(.MultipartAborted, 1)
+        if (try server.storage.abort_multipart(key, m.upload_id)) is .Err(e) { std.Log.error("aborting the multipart upload also failed: ${e.msg}") }
+    }
+    garret.Metrics.add(.PartWaitMs, m.waited_ns / 1_000_000)
+    let Multipart { done, back, .. } = move m
+    back.release()
+    done.release()
+    stored?
+    nar.compressed
+}

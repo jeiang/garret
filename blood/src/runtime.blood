@@ -4,6 +4,7 @@ namespace garret
 /// The C library calls `std` has no form for.
 pub shareable extern service Sys {
     fn exit(code: i32) = "exit";
+    fn chmod(@ptr path: [u8], mode: u32) -> i32 = "chmod";
     fn sendto(fd: i32, bytes: [u8], flags: i32, @ptr addr: [u8], len: u32) -> i64 fails { std.os.Errno } = "sendto";
 }
 
@@ -90,6 +91,11 @@ pub fn bind(addr: str, name: str) -> std.os.Fd needs { std.sys.Net, std.Log } fa
     fd
 }
 
+/// Makes a file its owner's alone.
+pub fn restrict(path: str) needs { Sys } fails { config.Error } {
+    if Sys.chmod(std.bytes.of_str("$path\0"), 0o600) != 0 { fail config.Error { msg: "restricting $path to its owner failed" } }
+}
+
 /// Tells systemd (`Type=notify`) the service is ready. Does nothing outside systemd.
 pub fn notify_ready() needs { Sys, std.sys.Env, std.sys.Net, std.sys.Clock, std.Log, std.os.Libc } {
     let path = std.sys.Env.var("NOTIFY_SOCKET") ?? ""
@@ -108,8 +114,9 @@ pub fn notify_ready() needs { Sys, std.sys.Env, std.sys.Net, std.sys.Clock, std.
 }
 
 /// Answers the metrics listener, which is internal: `/metrics` and `/healthz`.
-pub fn serve_internal(path: [u8], mut reply: serve.Reply) needs { Metrics, std.sys.Clock, std.sys.Fs } {
+pub fn serve_internal(service: str, path: [u8], mut reply: serve.Reply) needs { Metrics, std.sys.Clock, std.sys.Fs } {
     if path.eq(b"/metrics") {
+        reply.body.push_str("# TYPE garret_build_info gauge\ngarret_build_info{service=\"$service\",version=\"blood\",revision=\"unknown\"} 1\n")
         Metrics.render(mut reply.body)
         push_process_metrics(mut reply.body)
         reply.send(200, "Content-Type: text/plain; version=0.0.4\r\n")

@@ -1,0 +1,429 @@
+/// The Pusher: accepts NARs over Garret's push protocol, and owns every write to the cache.
+///
+/// One event loop accepts connections and answers what needs no waiting. Requests that touch the
+/// database, S3 or a client's body run on worker threads, one per upload slot and a few more.
+namespace pusher
+
+/// What every thread shares.
+pub struct Server {
+    cfg: config.Pusher
+    keys: Vec<narinfo.Key>
+    verifier: oidc.Verifier
+    storage: s3.Storage
+    flights: inflight.InFlight
+    /// The connection every write goes through, used while holding `db_gate`.
+    conn: sqlite.Db
+    db_gate: std.sync.Semaphore
+    /// One permit per upload that may run.
+    slots: std.sync.Semaphore
+    budget: Budget
+    parts: std.sync.Channel<Part>
+    /// Held for a whole eviction pass: each counts down from its own reading of the usage.
+    gc_pass: std.sync.Semaphore
+}
+
+/// Uploads that can run at once whatever the config allows, because each holds a thread and the
+/// runtime has 64.
+priv const MAX_UPLOADS: u64 = 32
+/// Workers beyond the upload slots, so other requests are answered while every slot is taken.
+priv const SPARE_WORKERS: u64 = 4
+priv const MAX_SENDERS: u64 = 16
+/// How long a stopping Pusher waits for uploads, and then for aborting those that outlived it.
+/// Together they stay under systemd's 90 s.
+priv const DRAIN_NS: u64 = 60_000_000_000
+priv const ABORT_NS: u64 = 20_000_000_000
+/// Largest Negotiation body.
+priv const MAX_NEGOTIATION: u64 = 2_097_152
+priv const JSON: str = "Content-Type: application/json\r\n"
+priv const RETRY: str = "Content-Type: application/json\r\nRetry-After: 1\r\n"
+
+/// What `garret login` needs to write a whole client config from one URL. Nothing in it is secret.
+@derive(std.Json)
+priv struct Discovery {
+    oidc: Option<Advertised>
+    public_keys: Vec<str>
+    puller_endpoint: Option<str>
+}
+
+@derive(std.Json)
+priv struct Advertised {
+    audience: str
+    client_id: Option<str>
+    issuer: str
+}
+
+priv fn discovery(cfg: config.Pusher, keys: [narinfo.Key]) -> str needs { std.Log } {
+    let doc = Discovery { oidc: .None, public_keys: [], puller_endpoint: cfg.puller_endpoint.clone() }
+    for i in cfg.oidc {
+        if doc.oidc is .None && i.client_id is .Some(_) { doc.oidc = .Some(Advertised { audience: i.audience.clone(), client_id: i.client_id.clone(), issuer: i.issuer.clone() }) }
+    }
+    for k in keys { doc.public_keys.push(k.public_key()) }
+    if doc.oidc is .None { std.Log.warn("no issuer sets `client_id`: /api/v1/discovery omits its oidc section and `garret login` cannot bootstrap a config") }
+    if doc.puller_endpoint is .None { std.Log.warn("no `puller_endpoint`: /api/v1/discovery omits it and `garret use`, `list` and `tree` stay unconfigured") }
+    std.json.encode(doc)
+}
+
+/// The last segment of `/api/v1/nar/<hash>`.
+priv fn upload_hash(path: [u8]) -> Option<[u8]> from { path } {
+    if path.len() > 12 && path.starts_with(b"/api/v1/nar/") && std.bytes.find_byte(path, 12, path.len(), '/') == path.len() { .Some(path[12..]) } else { .None }
+}
+
+/// Answers a request on the event loop's thread, or hands it to a worker.
+priv fn respond(document: str, rx: [u8], head: http.RequestHead, internal: bool, mut reply: serve.Reply) -> serve.After
+    needs { garret.Metrics, std.sys.Clock, std.sys.Fs }
+{
+    let started = std.sys.Clock.now()
+    let path = http.path_bytes(rx, head)
+    if internal {
+        garret.serve_internal("pusher", path, mut reply)
+        return .Keep
+    }
+    let (route, status): (garret.Route, u16) = if path.eq(b"/api/v1/missing-paths") {
+        if head.method is .Post { return .HandOff }
+        reply.send(405, "Allow: POST\r\n")
+        (.MissingPaths, 405)
+    } else if upload_hash(path) is .Some(_) {
+        if head.method is .Put { return .HandOff }
+        reply.send(405, "Allow: PUT\r\n")
+        (.Upload, 405)
+    } else if path.eq(b"/api/v1/discovery") {
+        if head.method is .Get | .Head {
+            reply.body.push_str(document)
+            reply.send(200, JSON)
+            (.Discovery, 200)
+        } else {
+            reply.send(405, "Allow: GET,HEAD\r\n")
+            (.Discovery, 405)
+        }
+    } else {
+        reply.send(404, "")
+        (.Unmatched, 404)
+    }
+    garret.Metrics.request(route, head.method, status, std.sys.Clock.now() - started)
+    .Keep
+}
+
+/// Answers a handed-off request: a Negotiation or an upload.
+priv fn answer(server: Server, mut call: serve.Call, mut waiter: serve.Waiter)
+    needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.Log }
+{
+    let started = std.sys.Clock.now()
+    garret.Metrics.shift(.RequestsInFlight, 1)
+    let hash = match upload_hash(call.path()) { .Some(part) => std.text.from_utf8_lossy(part), .None => "" }
+    let route = if hash.is_empty() { garret.Route.MissingPaths } else { garret.Route.Upload }
+    let status = match authenticate(server, mut call) {
+        .Err(status) => status,
+        .Ok(subject) => if hash.is_empty() { negotiate(server, mut call, mut waiter) } else { upload(server, mut call, mut waiter, hash, subject) },
+    }
+    garret.Metrics.shift(.RequestsInFlight, -1)
+    garret.Metrics.request(route, call.head.method, status, std.sys.Clock.now() - started)
+}
+
+priv fn send_json(mut call: serve.Call, status: u16, json: str) -> u16 needs { std.sys.Clock } {
+    call.reply.body.push_str(json)
+    call.send(status, JSON)
+    status
+}
+
+/// `{"error": ...}`.
+priv fn send_error(mut call: serve.Call, status: u16, why: str) -> u16 needs { std.sys.Clock } { send_json(mut call, status, "{\"error\":${std.json.encode(why)}}") }
+
+/// A refusal that passes; `Retry-After` makes the client wait instead of spending its retries.
+priv fn send_retry(mut call: serve.Call, status: u16, why: str) -> u16 needs { std.sys.Clock } {
+    call.reply.body.push_str("{\"error\":${std.json.encode(why)}}")
+    call.send(status, RETRY)
+    status
+}
+
+/// The caller, or the status its refusal was answered with. The reason stays in the log.
+priv fn authenticate(server: Server, mut call: serve.Call) -> Result<str, u16>
+    needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.Log }
+{
+    match (try server.verifier.check(call.header("authorization"))) {
+        .Ok(subject) => .Ok(subject),
+        .Err(rejection) => {
+            if !(rejection is .Missing) { std.Log.warn("rejected token: ${rejection.reason()}") }
+            let why = match rejection { .Missing => "missing bearer token", .Invalid(_) => "invalid token", .Refused(_) => "not authorized" }
+            call.reply.body.push_str("{\"error\":\"$why\"}")
+            .Err(rejection.send(mut call, "application/json"))
+        },
+    }
+}
+
+/// Answers a failure the caller cannot act on. Its cause names S3 keys, SQLite errors and paths, so
+/// it goes to the log under an id, and the caller gets the id to quote.
+priv fn send_internal(mut call: serve.Call, why: str, by_client: bool) -> u16 needs { std.sys.Clock, std.sys.Random, std.Log } {
+    let id = std.enc.hex_str(std.sys.Random.bytes(8) ?? [])
+    if by_client { std.Log.warn("client body failed (id $id): $why") } else { std.Log.error("internal error (id $id): $why") }
+    send_error(mut call, 500, "internal error (id $id)")
+}
+
+/// Negotiation: answers which of a JSON array of hashes the cache lacks, and unless the query says
+/// `refresh_grace=false` starts the Push Grace of those it holds again.
+priv fn negotiate(server: Server, mut call: serve.Call, mut waiter: serve.Waiter) -> u16
+    needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log }
+{
+    let refresh = match call.query() {
+        "" | "refresh_grace=true" => true,
+        "refresh_grace=false" => false,
+        _ => return send_error(mut call, 400, "malformed query"),
+    }
+    let body = match (try call.read_all(mut waiter, MAX_NEGOTIATION)) {
+        .Ok(.Some(bytes)) => bytes.clone(),
+        .Ok(.None) => return send_error(mut call, 413, "the request body is too large"),
+        .Err(_) => return send_error(mut call, 400, "the request body did not arrive"),
+    }
+    let hashes = std.json.decode_bytes<Vec<str>>(body) catch { _ => return send_error(mut call, 400, "the request body is not a JSON array of hashes") }
+    let started = std.sys.Clock.now()
+    let refresh_at: Option<i64> = if refresh { .Some(garret.unix_now()) } else { .None }
+    let missing = with_db(server) { conn => db.missing(conn, hashes, refresh_at)? } catch { e => return send_internal(mut call, "negotiation: ${e.msg}", false) }
+    garret.Metrics.observe(.QueryMissing, std.sys.Clock.now() - started)
+    garret.Metrics.observe(.NegotiationBatch, hashes.len())
+    garret.Metrics.add(.MissingPaths, missing.len())
+    if !hashes.is_empty() { garret.Metrics.observe(.NegotiationRatio, missing.len() * 1000 / hashes.len()) }
+    send_json(mut call, 200, std.json.encode(missing))
+}
+
+/// `{"status": ...}`, the answer to an upload that needs nothing more from the client.
+priv fn send_ack(mut call: serve.Call, status: u16, what: str) -> u16 needs { std.sys.Clock } { send_json(mut call, status, "{\"status\":\"$what\"}") }
+
+priv fn send_quiescing(mut call: serve.Call) -> u16 needs { garret.Metrics, std.sys.Clock } {
+    garret.Metrics.add(.SkippedQuiescing, 1)
+    send_retry(mut call, 503, "cache is quiescing for fsck --repair --quiesce")
+}
+
+/// One upload. Everything that can turn it away without the body comes first, so a client that sent
+/// `Expect: 100-continue` never sends it.
+priv fn upload(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, hash: str, subject: str) -> u16
+    needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log }
+{
+    if server.flights.is_quiescing() { return send_quiescing(mut call) }
+    // It becomes the database key and the S3 key.
+    if !garret.is_store_hash(hash) { return send_error(mut call, 400, "${std.json.encode(hash)} is not a store path hash") }
+    match (try with_db(server) { conn => db.exists(conn, hash)? }) {
+        .Ok(false) => (),
+        .Ok(true) => {
+            garret.Metrics.add(.SkippedExists, 1)
+            return send_ack(mut call, 200, "exists")
+        },
+        .Err(e) => return send_internal(mut call, "looking up $hash: ${e.msg}", false),
+    }
+    // Past the cap the queue belongs in the clients.
+    if !server.slots.try_acquire_one() {
+        garret.Metrics.add(.UploadsShed, 1)
+        return send_retry(mut call, 429, "too many concurrent uploads")
+    }
+    let entered = std.sys.Clock.now()
+    garret.Metrics.shift(.UploadsInFlight, 1)
+    let status = match move (try server.flights.claim(hash)) {
+        .Ok(claim) => {
+            let status = store_claimed(server, mut call, mut waiter, hash, subject)
+            server.flights.release(move claim)
+            status
+        },
+        // The first of two pushers wins. The other asks again later, because this one may still fail.
+        .Err(.Uploading) => {
+            garret.Metrics.add(.SkippedInProgress, 1)
+            send_ack(mut call, 200, "in-progress")
+        },
+        .Err(.Deleting) => {
+            garret.Metrics.add(.SkippedDeleting, 1)
+            send_retry(mut call, 503, "this path is being deleted; retry")
+        },
+        .Err(.Quiescing) => send_quiescing(mut call),
+    }
+    garret.Metrics.shift(.UploadsInFlight, -1)
+    garret.Metrics.add(.SlotMs, (std.sys.Clock.now() - entered) / 1_000_000)
+    server.slots.release(1)
+    status
+}
+
+/// Stores the Object a claim is held for, and answers.
+priv fn store_claimed(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, hash: str, subject: str) -> u16
+    needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log }
+{
+    // The row may have landed between the first look and the claim.
+    let held = with_db(server) { conn => db.exists(conn, hash)? } catch { e => return send_internal(mut call, "looking up $hash: ${e.msg}", false) }
+    if held {
+        garret.Metrics.add(.SkippedExists, 1)
+        return send_ack(mut call, 200, "exists")
+    }
+    let started = std.sys.Clock.now()
+    let stored = try store_object(server, mut call, mut waiter, hash, subject)
+    garret.Metrics.add(.ClientWaitMs, call.waited_ns / 1_000_000)
+    garret.Metrics.observe(if stored is .Ok(_) { .UploadAccepted } else { .UploadFailed }, std.sys.Clock.now() - started)
+    match stored {
+        .Ok(size) => {
+            garret.Metrics.add(.UploadsAccepted, 1)
+            garret.Metrics.observe(.UploadBytes, size)
+            send_ack(mut call, 201, "created")
+        },
+        .Err(.Refused { why }) => {
+            garret.Metrics.add(.FailedRefused, 1)
+            send_error(mut call, 400, why)
+        },
+        .Err(.ClientBody { why }) => {
+            garret.Metrics.add(.FailedClientBody, 1)
+            send_internal(mut call, "$hash: $why", true)
+        },
+        .Err(.Storage { why }) => {
+            garret.Metrics.add(.FailedStorage, 1)
+            send_internal(mut call, why, false)
+        },
+        .Err(.Internal { why }) => {
+            garret.Metrics.add(.FailedInternal, 1)
+            send_internal(mut call, why, false)
+        },
+    }
+}
+
+/// Checks, stores and signs one NAR, then writes its row: the Blob is there before the row is.
+priv fn store_object(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, hash: str, subject: str) -> u64
+    needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } fails { Failure }
+{
+    let start = std.bytes.Bytes.new()
+    let preamble = read_preamble(server, mut call, mut waiter, mut start)?
+    let object = claimed_object(hash, preamble, server.cfg.store_dir, subject)?
+    let check = new_check(object.nar_hash, object.nar_size.to_u64())
+    let size = store_nar(server, mut call, mut waiter, garret.blob_key(hash), start, mut check)?
+    object.file_size = size.to_i64()
+    object.sigs = narinfo.sign(object, server.cfg.store_dir, server.keys)
+    let writing = std.sys.Clock.now()
+    with_db(server) { conn => db.insert_object(conn, object, garret.unix_now())? } catch { e => fail Failure.Internal { why: "writing the row of $hash: ${e.msg}" } }
+    garret.Metrics.observe(.QueryInsert, std.sys.Clock.now() - writing)
+    size
+}
+
+/// Aborts the multipart uploads of whatever is still uploading at the end of the drain, so a restart
+/// leaks no parts. The threads cut off may open one more meanwhile, so it lists until none is left.
+priv fn abort_the_rest(server: Server) needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } {
+    std.Log.warn("uploads still in flight after ${DRAIN_NS / 1_000_000_000}s: aborting their multiparts")
+    let until = std.sys.Clock.now() + ABORT_NS
+    while std.sys.Clock.now() < until {
+        match (try abort_stale(server, 0, false)) {
+            .Ok(0) => return,
+            .Ok(n) => std.Log.info("aborted $n multipart upload(s)"),
+            .Err(e) => {
+                std.Log.warn("aborting multiparts on shutdown: ${e.msg}")
+                std.sys.Clock.sleep(std.time.seconds(1))
+            },
+        }
+    }
+    std.Log.error("multiparts still open: left to the orphan sweep")
+}
+
+/// Sets everything up that can fail, then serves until SIGTERM or SIGINT.
+priv fn start() needs { std.sys.Host, std.sys.Unix, std.os.Libc, garret.Sys, sqlite.C, std.tasks.Tasks, std.Log } fails { config.Error, sqlite.Error, std.sys.IoError } {
+    let cfg = config.parse_pusher(garret.read_config("pusher")?)?
+    if cfg.telemetry { std.Log.warn("[telemetry] is not supported: no spans are exported") }
+    if cfg.gc is .None { std.Log.warn("no [gc] section: the cache is unbounded and will never evict") }
+    if cfg.limits.max_concurrent_uploads > MAX_UPLOADS {
+        std.Log.warn("limits.max_concurrent_uploads: running at most $MAX_UPLOADS at once")
+        cfg.limits.max_concurrent_uploads = MAX_UPLOADS
+    }
+    let keys: Vec<narinfo.Key> = []
+    for file in cfg.signing_key_files { keys.push(read_key(file)?) }
+    let (key_id, secret) = garret.s3_credentials(cfg.s3)?
+    let bucket = s3.Bucket.new(cfg.s3, key_id, secret)?
+    // Before any thread starts, so every thread leaves these signals to the watcher.
+    let signals = std.sys.Signals.open([.Term, .Int])?
+    defer { let _ = try std.sys.Signals.close(move signals) }
+    let .Some(stop) = std.sys.Signals.poll_fd(signals) else { fail config.Error { msg: "signals cannot be polled here" } }
+    // Bound before anything else happens, so a second Pusher never touches the database.
+    let internal = garret.bind(cfg.metrics_listen, "metrics")?
+    defer std.sys.Net.close_quiet(move internal)
+    let public = garret.bind(cfg.listen, "pusher")?
+    defer std.sys.Net.close_quiet(move public)
+    let admin: Option<std.os.Fd> = match cfg.admin_socket { .Some(path) => .Some(bind_admin(path)?), .None => .None }
+    defer { if move admin is .Some(fd) { std.sys.Net.close_quiet(move fd) } }
+    let conn = db.connect(cfg.db_path, true)?
+    defer conn.close()
+    db.migrate(conn)?
+    if (try conn.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(e) { std.Log.warn("startup WAL checkpoint failed: ${e.msg}") }
+    let storage = s3.Storage.new(cfg.s3, bucket)?
+    let server = Server {
+        verifier: oidc.Verifier.new(cfg.oidc), cfg, keys, storage, flights: inflight.InFlight.new(), conn: conn.clone(), db_gate: std.sync.Semaphore.new(1),
+        slots: std.sync.Semaphore.new(cfg.limits.max_concurrent_uploads), budget: Budget.new(cfg.limits.max_in_flight_bytes), parts: std.sync.Channel.unbounded(), gc_pass: std.sync.Semaphore.new(1),
+    }
+    run(move server, serve.Doors { public, internal: .Some(internal), stop, drain_ns: DRAIN_NS }, admin)
+}
+
+priv fn read_key(file: str) -> narinfo.Key needs { std.sys.Fs } fails { config.Error } {
+    let text = std.sys.Fs.read_text(file) catch {
+        std.Malformed { .. } => fail config.Error { msg: "signing key $file is not UTF-8" },
+        std.sys.IoError { kind, .. } => fail config.Error { msg: "reading signing key $file: $kind" },
+    }
+    narinfo.Key.parse(text) catch { e => fail config.Error { msg: "$file: ${e.msg}" } }
+}
+
+/// Serves until the stop signal, drains, and ends the process.
+priv fn run(move server: Server, doors: serve.Doors, admin: Option<std.os.Fd>)
+    needs { sqlite.C, garret.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, std.Log }
+{
+    let limits = server.cfg.limits
+    let workers = limits.max_concurrent_uploads + SPARE_WORKERS
+    let slots = limits.max_in_flight_bytes / limits.part_size
+    let senders = std.num.min(slots, MAX_SENDERS)
+    let document = discovery(server.cfg, server.keys)
+    let jobs: std.sync.Channel<serve.Job> = std.sync.Channel.unbounded()
+    provide { garret.Metrics.Live(garret.Cells.new(workers + senders + ADMINS + 3)) } {
+        garret.Metrics.set(.StartTime, garret.unix_now())
+        garret.Metrics.set(.UploadsLimit, limits.max_concurrent_uploads.to_i64())
+        garret.Metrics.set(.BufferLimit, limits.max_in_flight_bytes.to_i64())
+        garret.Metrics.set(.PartSlotsLimit, slots.to_i64())
+        garret.Metrics.set(.BufferBytes, 0)
+        garret.notify_ready()
+        scope {
+            let answering = fork {
+                std.tasks.parallel_for(workers) { _ =>
+                    if (try serve.work(jobs) { mut call, mut waiter => answer(server, mut call, mut waiter) }) is .Err(e) { garret.die("worker failed: $e") }
+                }
+            }
+            let sending = fork { std.tasks.parallel_for(senders) { _ => send_parts(server) } }
+            let ticking = fork { background(server) }
+            let sweeping = fork { sweep_forever(server) }
+            let commanding = fork { if admin is .Some(listener) { std.tasks.parallel_for(ADMINS) { _ => serve_admin(server, listener) } } }
+            let served = try serve.run(doors, jobs) { rx, head, internal, mut reply => respond(document, rx, head, internal, mut reply) }
+            if served is .Err(e) { garret.die("event loop failed: $e") }
+            if server.flights.uploads() > 0 { abort_the_rest(server) }
+            // Background passes have no end to wait for, and SQLite survives being cut off.
+            garret.Sys.exit(0)
+            // `exit` does not return, but only its author knows: the compiler wants every owner closed.
+            answering.join_ok()
+            sending.join_ok()
+            ticking.join_ok()
+            sweeping.join_ok()
+            commanding.join_ok()
+        }
+        jobs.close_drain { move job => job.finish(false) }
+        let Server { verifier, storage, flights, parts, budget, .. } = move server
+        parts.close_drain { move part => drop_part(budget, move part) }
+        verifier.close()
+        storage.close()
+        flights.close()
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, garret.Sys, sqlite.C, std.tasks.PoolTasks } {
+        provide { garret.Stdout(garret.log_level()) } {
+            try {
+                start()?
+                0
+            } catch {
+                config.Error { msg } => {
+                    std.Log.error(msg)
+                    1
+                },
+                sqlite.Error { msg, .. } => {
+                    std.Log.error("database: $msg")
+                    1
+                },
+                e => {
+                    std.Log.error("$e")
+                    1
+                },
+            }
+        }
+    }
+}

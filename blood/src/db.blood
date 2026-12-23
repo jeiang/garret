@@ -236,7 +236,7 @@ pub fn insert_object(db: sqlite.Db, obj: Object, now: i64) needs { sqlite.C } fa
     let hash = obj.store_path_hash
     db.immediate() {
         // A re-push of an Object we already hold must not count its bytes twice.
-        let previous = db.int_of("SELECT file_size FROM objects WHERE store_path_hash = ?1", .Some(hash))? ?? 0
+        let previous = file_size(db, hash)? ?? 0
         // An upsert, not INSERT OR REPLACE: REPLACE deletes the old row, which would cascade to the
         // Object's pins, so a re-push would silently unpin it.
         let st = db.prepare("INSERT INTO objects (store_path_hash, store_path, name, nar_hash, nar_size,
@@ -322,6 +322,11 @@ pub fn created_at(db: sqlite.Db, hash: str) -> Option<i64> needs { sqlite.C } fa
     db.int_of("SELECT created_at FROM objects WHERE store_path_hash = ?1", .Some(hash))?
 }
 
+/// The Object's stored size, if it has a row.
+pub fn file_size(db: sqlite.Db, hash: str) -> Option<i64> needs { sqlite.C } fails { sqlite.Error } {
+    db.int_of("SELECT file_size FROM objects WHERE store_path_hash = ?1", .Some(hash))?
+}
+
 /// Cache usage from the maintained counter, so a GC tick checks the quota without summing rows.
 pub fn total_bytes(db: sqlite.Db) -> i64 needs { sqlite.C } fails { sqlite.Error } {
     db.int_of("SELECT total_bytes FROM stats WHERE id = 1", .None)? ?? 0
@@ -386,7 +391,7 @@ pub fn evict_object(db: sqlite.Db, hash: str, now: i64) -> Option<i64> needs { s
 /// afterwards: a failure then leaves an orphan for the sweep rather than a row with no Blob.
 pub fn delete_object(db: sqlite.Db, hash: str) -> Option<i64> needs { sqlite.C } fails { sqlite.Error } {
     db.immediate() {
-        let size = db.int_of("SELECT file_size FROM objects WHERE store_path_hash = ?1", .Some(hash))?
+        let size = file_size(db, hash)?
         if size is .Some(n) { remove_row(db, hash, n)? }
         size
     }?

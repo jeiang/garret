@@ -1,0 +1,315 @@
+/// Deleting Objects: eviction down to the Quota, and the Orphan Sweep. Both run in the Pusher, where
+/// they can see which paths are being uploaded.
+namespace pusher
+
+/// Candidates per query. Evicting a root frees its dependencies, which the next query finds.
+priv const EVICT_BATCH: i64 = 500
+priv const SWEEP_EVERY_NS: u64 = 604_800_000_000_000
+priv const SWEEP_RETRY_NS: u64 = 300_000_000_000
+/// How often the background thread looks for something to do.
+priv const TICK_NS: u64 = 5_000_000_000
+
+/// A failed command or background pass, for the operator.
+@derive(Eq, Show)
+pub struct Error { pub msg: str }
+
+/// Runs `body` on the writer connection, one caller at a time. It must not wait on anything else.
+priv fn with_db<T: ?Discard>(server: Server, body: (sqlite.Db) -> T from { body } fails E) -> T needs { garret.Metrics, std.sys.Clock } fails E {
+    let from = std.sys.Clock.now()
+    server.db_gate.acquire(1)
+    defer server.db_gate.release(1)
+    garret.Metrics.observe(.DbLockWait, std.sys.Clock.now() - from)
+    body(server.conn)?
+}
+
+/// Paths whose rows are gone or going, and the claims that keep uploads off them until their Blobs
+/// are gone too. An upload in between would write a Blob that the pending delete then removes.
+pub linear struct Deletion {
+    claims: Vec<inflight.Claim>
+    keys: Vec<str>
+}
+
+pub fn Deletion.new() -> Deletion { Deletion { claims: Vec.new_linear(), keys: [] } }
+
+/// Claims every path before the first row goes. One already claimed fails the whole command before
+/// anything is deleted.
+priv fn claim_all(server: Server, hashes: [str]) -> Deletion fails { Error } {
+    let d = Deletion.new()
+    for hash in hashes {
+        match move (try server.flights.claim_delete(hash)) {
+            .Ok(claim) => d.claims.push_linear(move claim),
+            .Err(held) => {
+                d.release(server)
+                fail Error { msg: "$hash is being ${if held is .Upload { "uploaded" } else { "deleted" }}; nothing was deleted, retry" }
+            },
+        }
+    }
+    d
+}
+
+/// Queues the Blob of a path whose row is gone.
+pub fn Deletion.queue(mut d: Deletion, hash: str) { d.keys.push(garret.blob_key(hash)) }
+
+pub fn Deletion.release(move d: Deletion, server: Server) {
+    let Deletion { claims, .. } = move d
+    Vec.drain_with(move claims) { move claim => server.flights.release(move claim) }
+}
+
+/// Deletes the queued Blobs, then releases the claims whether or not that worked: a Blob that stayed
+/// is an orphan for the sweep.
+pub fn Deletion.finish(move d: Deletion, server: Server)
+    needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } fails { Error }
+{
+    let deleted = try server.storage.delete(d.keys)
+    d.release(server)
+    if deleted is .Err(e) { fail Error { msg: e.msg } }
+}
+
+/// What one eviction pass did.
+@derive(Copy)
+priv struct Pass {
+    evicted: u64 = 0
+    bytes_freed: i64 = 0
+    /// Usage is still above the low watermark, but all that is left is referenced, pinned, or inside
+    /// its Push Grace. That calls for an alarm, not for a broken closure.
+    exhausted: bool = false
+}
+
+/// One tick of the schedule: a counter check, and a pass once usage is past the high watermark. A
+/// tick that finds nothing to evict succeeded too: the timestamp says GC is alive.
+priv fn gc_tick(server: Server, gc: config.Gc)
+    needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } fails { Error }
+{
+    let usage = with_db(server) { conn => db.total_bytes(conn)? } catch {
+        e => {
+            garret.Metrics.add(.GcPassFailed, 1)
+            fail Error { msg: e.msg }
+        },
+    }
+    garret.Metrics.set(.GcUsage, usage)
+    garret.Metrics.set(.GcQuota, gc.quota_bytes.to_i64())
+    garret.Metrics.set(.GcHigh, gc.high())
+    garret.Metrics.set(.GcLow, gc.low())
+    if usage < gc.high() {
+        garret.Metrics.set(.GcLastSuccess, garret.unix_now())
+        return
+    }
+    let _ = gc_run(server, gc)?
+}
+
+/// One eviction pass. A second one waits for the first and starts from the usage it left.
+priv fn gc_run(server: Server, gc: config.Gc) -> Pass
+    needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } fails { Error }
+{
+    let pass = server.gc_pass.with_permit(1) { try evict(server, gc.low()) }
+    match pass {
+        .Ok(done) => done,
+        .Err(e) => {
+            garret.Metrics.add(.GcPassFailed, 1)
+            fail e
+        },
+    }
+}
+
+/// Evicts until usage reaches `low` or nothing may go. Every root that stays keeps its whole closure.
+priv fn evict(server: Server, low: i64) -> Pass
+    needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } fails { Error }
+{
+    let started = std.sys.Clock.now()
+    let pass = Pass {}
+    let usage = with_db(server) { conn => db.reconcile_total_bytes(conn)? } catch { e => fail Error { msg: e.msg } }
+    while usage > low {
+        let now = garret.unix_now()
+        let querying = std.sys.Clock.now()
+        let candidates = with_db(server) { conn => db.evictable(conn, EVICT_BATCH, now)? } catch { e => fail Error { msg: e.msg } }
+        garret.Metrics.observe(.QueryEvictable, std.sys.Clock.now() - querying)
+        if candidates.is_empty() {
+            pass.exhausted = true
+            garret.Metrics.add(.GcExhausted, 1)
+            std.Log.error("GC cannot reach the low watermark: everything left is referenced, pinned, or pushed within the last ${garret.PUSH_GRACE / 3600} hours (usage $usage, low $low)")
+            break
+        }
+        let gone = Deletion.new()
+        let settled = false
+        let fault: Option<Error> = .None
+        for c in candidates {
+            match move (try server.flights.claim_delete(c.hash)) {
+                .Err(_) => continue,
+                .Ok(claim) => {
+                    settled = true
+                    let evicting = std.sys.Clock.now()
+                    // One negotiated or referenced since the query stays, and the next query skips it.
+                    let freed = try with_db(server) { conn => db.evict_object(conn, c.hash, now)? }
+                    garret.Metrics.observe(.QueryEvict, std.sys.Clock.now() - evicting)
+                    match freed {
+                        .Ok(.Some(bytes)) => {
+                            usage -= bytes
+                            pass.evicted += 1
+                            pass.bytes_freed += bytes
+                            gone.claims.push_linear(move claim)
+                            gone.queue(c.hash)
+                        },
+                        .Ok(.None) => server.flights.release(move claim),
+                        .Err(e) => {
+                            server.flights.release(move claim)
+                            fault = .Some(Error { msg: e.msg.clone() })
+                            break
+                        },
+                    }
+                },
+            }
+            if usage <= low { break }
+        }
+        // Rows already gone take their Blobs with them, whatever stopped the loop.
+        gone.finish(server)?
+        if fault is .Some(e) { fail e.clone() }
+        if !settled {
+            std.Log.warn("GC pass stopped: every candidate is in flight (usage $usage, low $low)")
+            break
+        }
+    }
+    garret.Metrics.add(.GcObjects, pass.evicted)
+    garret.Metrics.add(.GcBytes, pass.bytes_freed.to_u64())
+    garret.Metrics.observe(.GcPass, std.sys.Clock.now() - started)
+    garret.Metrics.set(.GcLastSuccess, garret.unix_now())
+    garret.Metrics.set(.GcUsage, usage)
+    std.Log.info("GC pass complete: evicted ${pass.evicted}, freed ${pass.bytes_freed} bytes")
+    pass
+}
+
+/// Runs GC on its schedule and keeps the issuers' keys fresh.
+priv fn background(server: Server)
+    needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.Log }
+{
+    let due = std.sys.Clock.now()
+    while true {
+        let pause = TICK_NS
+        if server.cfg.gc is .Some(gc) {
+            let every = gc.interval_secs * 1_000_000_000
+            if std.sys.Clock.now() >= due {
+                if (try gc_tick(server, gc)) is .Err(e) { std.Log.error("GC pass failed: ${e.msg}") }
+                due = std.sys.Clock.now() + every
+            }
+            pause = std.num.min(pause, every)
+        }
+        std.sys.Clock.sleep(std.time.nanos(pause))
+        server.verifier.maintain()
+    }
+}
+
+/// The rows, in the order the bucket lists their Blobs, fetched a page at a time as the listing
+/// advances.
+priv struct Rows {
+    page: Vec<db.Brief> = []
+    at: u64 = 0
+    last: str = ""
+    done: bool = false
+}
+
+/// The next row whose hash is at most `through`, or any row for `.None`.
+priv fn Rows.next(mut rows: Rows, server: Server, through: Option<str>) -> Option<db.Brief> needs { sqlite.C, garret.Metrics, std.sys.Clock } fails { Error } {
+    if rows.at == rows.page.len() {
+        if rows.done { return .None }
+        let after = rows.last.clone()
+        rows.page = with_db(server) { conn => db.objects_after(conn, after)? } catch { e => fail Error { msg: e.msg } }
+        rows.at = 0
+        rows.done = rows.page.len().to_i64() < db.ROW_PAGE
+        if rows.page.is_empty() { return .None }
+        rows.last = rows.page[rows.page.len() - 1].hash.clone()
+    }
+    if through is .Some(limit) && rows.page[rows.at].hash > limit { return .None }
+    rows.at += 1
+    .Some(rows.page[rows.at - 1].clone())
+}
+
+/// Walks the bucket and the rows together, calling `each` with every Blob, every row, or a Blob and
+/// its row. Neither side is ever held whole.
+priv fn walk(server: Server, each: (Option<s3.Blob>, Option<db.Brief>) -> () from { each })
+    needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
+{
+    let lister = s3.Lister.new()
+    let rows = Rows {}
+    while (lister.next_page(server.storage) catch { e => fail Error { msg: e.msg } }) is .Some(page) {
+        for blob in page {
+            let own: Option<db.Brief> = .None
+            while rows.next(server, .Some(blob.hash.clone()))? is .Some(row) {
+                if row.hash == blob.hash {
+                    own = .Some(row.clone())
+                    break
+                }
+                each(.None, .Some(row.clone()))
+            }
+            each(.Some(blob.clone()), own.clone())
+        }
+    }
+    while rows.next(server, .None)? is .Some(row) { each(.None, .Some(row.clone())) }
+}
+
+/// Whether a Blob with no row may be deleted: a row lands only after its Blob, so a young one or one
+/// whose path is claimed may belong to a push under way.
+priv fn is_orphan(server: Server, blob: s3.Blob) -> bool {
+    blob.age_secs >= server.cfg.orphan_grace_secs.to_i64() && !server.flights.contains(blob.hash)
+}
+
+/// The Orphan Sweep: deletes Blobs with no row and aborts abandoned multipart uploads.
+priv fn sweep(server: Server) needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } fails { Error } {
+    // Before orphans are claimed, because this skips claimed paths.
+    let aborted = abort_stale(server, server.cfg.orphan_grace_secs.to_i64(), true) catch { e => fail Error { msg: e.msg } }
+    let found: Vec<str> = []
+    walk(server) { blob, row =>
+        if blob is .Some(b) && row is .None && is_orphan(server, b) { found.push(b.hash.clone()) }
+    }?
+    let gone = Deletion.new()
+    let fault: Option<Error> = .None
+    for hash in found {
+        // Claimed from a last look at the row until the Blob is gone.
+        match move (try server.flights.claim_delete(hash)) {
+            .Err(_) => (),
+            .Ok(claim) => match (try with_db(server) { conn => db.exists(conn, hash)? }) {
+                .Ok(false) => {
+                    gone.claims.push_linear(move claim)
+                    gone.queue(hash)
+                },
+                .Ok(true) => server.flights.release(move claim),
+                .Err(e) => {
+                    server.flights.release(move claim)
+                    fault = .Some(Error { msg: e.msg.clone() })
+                    break
+                },
+            },
+        }
+    }
+    let count = gone.keys.len()
+    gone.finish(server)?
+    if fault is .Some(e) { fail e.clone() }
+    garret.Metrics.add(.OrphansDeleted, count)
+    garret.Metrics.add(.StaleAborted, aborted)
+    garret.Metrics.set(.GcLastSweep, garret.unix_now())
+    if count > 0 || aborted > 0 { std.Log.info("orphan sweep complete: $count orphans, $aborted multiparts") }
+}
+
+/// Aborts multipart uploads older than `grace_secs`, except, with `spare_live`, those an upload here
+/// owns. Answers how many.
+priv fn abort_stale(server: Server, grace_secs: i64, spare_live: bool) -> u64
+    needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { s3.Error }
+{
+    let count: u64 = 0
+    for p in server.storage.pending()? {
+        if p.age_secs < grace_secs || spare_live && server.flights.contains(p.hash) { continue }
+        server.storage.abort_multipart(garret.blob_key(p.hash), p.upload_id)?
+        count += 1
+    }
+    count
+}
+
+/// Sweeps at startup and then weekly; after a failure, again soon.
+priv fn sweep_forever(server: Server) needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } {
+    while true {
+        let swept = try sweep(server)
+        if swept is .Err(e) {
+            garret.Metrics.add(.GcSweepFailed, 1)
+            std.Log.error("orphan sweep failed: ${e.msg}")
+        }
+        std.sys.Clock.sleep(std.time.nanos(if swept is .Ok(_) { SWEEP_EVERY_NS } else { SWEEP_RETRY_NS }))
+    }
+}

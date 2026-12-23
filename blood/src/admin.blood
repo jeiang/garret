@@ -1,0 +1,344 @@
+/// The Pusher's admin socket: one JSON request per line, one JSON reply back. Its file mode, 0600, is
+/// the whole access check: only root and the Pusher's own user can connect, and both already hold
+/// everything it grants.
+namespace pusher
+
+/// Requests answered at once, so a long repair does not hold up a status check.
+priv const ADMINS: u64 = 2
+priv const MAX_LINE: u64 = 16_777_216
+/// How long a quiesced repair waits for uploads to finish.
+priv const QUIESCE_NS: u64 = 300_000_000_000
+
+/// Binds the admin socket, replacing one a crashed process left behind. Anything else at that path
+/// is refused.
+priv fn bind_admin(path: str) -> std.os.Fd needs { garret.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.Log } fails { config.Error } {
+    let parent = path[..path.rfind("/") ?? 0].clone()
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent) catch { e => fail config.Error { msg: "creating $parent: $e" } } }
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(stat) => {
+            // S_IFSOCK
+            if stat.mode & 0o170000 != 0o140000 { fail config.Error { msg: "$path exists and is not a socket; refusing to replace it" } }
+            std.sys.Fs.remove(path) catch { e => fail config.Error { msg: "removing stale socket $path: $e" } }
+        },
+        .Err(_) => (),
+    }
+    let fd = std.sys.Unix.listen(path, 16) catch { e => fail config.Error { msg: "binding $path: $e" } }
+    if (try garret.restrict(path)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    std.Log.info("admin socket listening on $path")
+    fd
+}
+
+/// Answers admin connections, one after another, for as long as the process runs.
+priv fn serve_admin(server: Server, listener: std.os.Fd)
+    needs { sqlite.C, garret.Metrics, garret.Sys, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Fs, std.Log }
+{
+    while true {
+        // Threads share the C library, but not `std.sys.Unix`.
+        match move (try std.os.unix_accept(listener)) {
+            .Ok(fd) => {
+                if (try converse(server, fd)) is .Err(e) { std.Log.warn("admin connection failed: $e") }
+                std.sys.Net.close_quiet(move fd)
+            },
+            .Err(e) => {
+                std.Log.warn("admin socket: $e")
+                std.sys.Clock.sleep(std.time.millis(200))
+            },
+        }
+    }
+}
+
+priv fn converse(server: Server, fd: std.os.Fd)
+    needs { sqlite.C, garret.Metrics, garret.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Fs, std.Log } fails { std.sys.IoError }
+{
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let end = std.bytes.find_byte(rx, 0, rx.len(), '\n')
+        if end == rx.len() {
+            if rx.len() > MAX_LINE || std.sys.Net.recv_upto(fd, mut rx, 65_536)? == 0 { return }
+            continue
+        }
+        let reply = answer_admin(server, rx.view_range(0, end)) catch { e => "{\"error\":{\"message\":${std.json.encode(e.msg)}}}" }
+        rx.consume(end + 1)
+        std.sys.Net.send(fd, std.bytes.of_str("$reply\n"))?
+    }
+}
+
+/// Runs one request and answers its reply as JSON.
+priv fn answer_admin(server: Server, line: [u8]) -> str
+    needs { sqlite.C, garret.Metrics, garret.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Fs, std.Log } fails { Error }
+{
+    let c = std.json.Cursor.new(line)
+    try {
+        match c.field("command")?.as_str()? {
+            "status" => status(server)?,
+            "gc-run" => {
+                let .Some(gc) = server.cfg.gc else { fail Error { msg: "no [gc] section is configured" } }
+                let pass = gc_run(server, gc)?
+                "{\"gc\":{\"evicted\":${pass.evicted},\"bytes_freed\":${pass.bytes_freed},\"candidates_exhausted\":${pass.exhausted}}}"
+            },
+            "resign" => resign(server)?,
+            "delete" => {
+                let done = delete(server, c.field("hashes")?.decode<Vec<str>>()?, c.field("dry_run")?.as_bool()?)?
+                "{\"delete\":{\"deleted\":${done.deleted},\"bytes_freed\":${done.bytes_freed},\"missing\":${std.json.encode(done.missing)}}}"
+            },
+            "pin" => {
+                let (name, hash, expires_at) = (c.field("name")?.as_str()?, c.field("hash")?.as_str()?, c.opt_i64("expires_at")?)
+                with_db(server) { conn => db.pin(conn, name, hash, expires_at, garret.unix_now())? }?
+                "\"pin\""
+            },
+            "unpin" => {
+                let name = c.field("name")?.as_str()?
+                "{\"unpin\":{\"removed\":${with_db(server) { conn => db.unpin(conn, name)? }?}}}"
+            },
+            "fsck" => fsck(server, c.field("verify_sizes")?.as_bool()?, c.field("repair")?.as_str()?)?,
+            "prune" => prune(server, c.field("before")?.as_i64()?, c.field("dry_run")?.as_bool()?)?,
+            "delete-pushed-by" => delete_pushed_by(server, c.field("subject")?.as_str()?, c.opt_i64("since")?, c.field("dry_run")?.as_bool()?)?,
+            "backup" => "{\"backup\":{\"bytes\":${backup(server, c.field("path")?.as_str()?)?}}}",
+            other => fail Error { msg: "bad request: unknown command ${garret.log_safe(other)}" },
+        }
+    } catch {
+        std.json.Bad { .. } => fail Error { msg: "bad request" },
+        sqlite.Error { msg, .. } => fail Error { msg },
+        Error { msg } => fail Error { msg },
+    }
+}
+
+priv fn status(server: Server) -> str needs { sqlite.C, garret.Metrics, std.sys.Clock } fails { sqlite.Error } {
+    let (objects, bytes) = with_db(server) { conn => (db.object_count(conn)?, db.total_bytes(conn)?) }?
+    let quota = match server.cfg.gc { .Some(gc) => "${gc.quota_bytes}", .None => "null" }
+    "{\"status\":{\"objects\":$objects,\"total_bytes\":$bytes,\"quota_bytes\":$quota,\"uploads_in_flight\":${server.flights.uploads()}}}"
+}
+
+/// What a delete did, or on a dry run would do.
+priv struct Deleted {
+    deleted: u64 = 0
+    bytes_freed: i64 = 0
+    /// Hashes the cache does not hold, reported so a typo does not look like success.
+    missing: Vec<str> = []
+}
+
+/// Removes Objects outright, whatever still refers to them: GC decides by reachability, and this is
+/// the operator saying otherwise.
+priv fn delete(server: Server, hashes: [str], dry_run: bool) -> Deleted
+    needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } fails { Error }
+{
+    let seen: Set<str> = Set.new()
+    let once: Vec<str> = []
+    for hash in hashes { if seen.insert(hash.clone()) { once.push(hash.clone()) } }
+    let gone = if dry_run { Deletion.new() } else { claim_all(server, once)? }
+    let done = Deleted {}
+    let fault: Option<Error> = .None
+    for hash in once {
+        let freed = try with_db(server) { conn => if dry_run { db.file_size(conn, hash)? } else { db.delete_object(conn, hash)? } }
+        match freed {
+            .Ok(.Some(bytes)) => {
+                done.deleted += 1
+                done.bytes_freed += bytes
+                if !dry_run { gone.queue(hash) }
+            },
+            .Ok(.None) => done.missing.push(hash.clone()),
+            .Err(e) => {
+                fault = .Some(Error { msg: e.msg.clone() })
+                break
+            },
+        }
+    }
+    gone.finish(server)?
+    if fault is .Some(e) { fail e.clone() }
+    done
+}
+
+/// Incident response after a push credential leaks: deletes what exactly this subject pushed.
+priv fn delete_pushed_by(server: Server, subject: str, since: Option<i64>, dry_run: bool) -> str
+    needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } fails { Error, sqlite.Error }
+{
+    let matched = with_db(server) { conn => db.pushed_by(conn, subject, since ?? std.i64.MIN)? }?
+    let hashes: Vec<str> = []
+    for row in matched { hashes.push(row.hash.clone()) }
+    let done = delete(server, hashes, dry_run)?
+    // Gone since the listing, so not this command's doing.
+    let missing: Set<str> = Set.new()
+    for hash in done.missing { let _ = missing.insert(hash.clone()) }
+    let names: Vec<str> = []
+    for row in matched { if !missing.contains(row.hash) { names.push("${row.hash}-${row.name}") } }
+    if !dry_run { std.Log.info("deleted ${names.len()} objects pushed by ${garret.log_safe(subject)}, freed ${done.bytes_freed} bytes") }
+    "{\"delete-pushed-by\":{\"objects\":${std.json.encode(names)},\"bytes_freed\":${done.bytes_freed}}}"
+}
+
+/// Deletes closures last pushed before `before`, whatever the usage: the operator chose the cutoff.
+priv fn prune(server: Server, before: i64, dry_run: bool) -> str
+    needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } fails { Error, sqlite.Error }
+{
+    // Listed and deleted without letting go of the connection, so no Negotiation refreshes a doomed
+    // path in between.
+    let (doomed, gone) = with_db(server) { conn =>
+        let doomed = db.prunable(conn, before, garret.unix_now())?
+        let hashes: Vec<str> = []
+        for row in doomed { hashes.push(row.hash.clone()) }
+        let gone = if dry_run { Deletion.new() } else { claim_all(server, hashes)? }
+        if !dry_run {
+            if (try db.delete_pruned(conn, doomed)) is .Err(e) {
+                gone.release(server)
+                fail e
+            }
+            for hash in hashes { gone.queue(hash) }
+        }
+        (doomed, gone)
+    }?
+    gone.finish(server)?
+    let names: Vec<str> = []
+    let freed: i64 = 0
+    for row in doomed {
+        names.push("${row.hash}-${row.name}")
+        freed += row.file_size
+    }
+    if !dry_run { std.Log.info("prune complete: ${names.len()} objects, freed $freed bytes") }
+    "{\"prune\":{\"pruned\":${std.json.encode(names)},\"bytes_freed\":$freed}}"
+}
+
+/// Signs every Object again with the configured keys, after one was added. A row is signed again only
+/// if one of its signatures verifies under a configured key: signing blindly would turn altered
+/// metadata into a genuine signature.
+priv fn resign(server: Server) -> str needs { sqlite.C, garret.Metrics, std.sys.Clock, std.Log } fails { sqlite.Error } {
+    let (resigned, refused): (u64, u64) = (0, 0)
+    let after = ""
+    // A page of rows at a time, so pushes wait for at most one page.
+    loop {
+        let objects = with_db(server) { conn =>
+            let out: Vec<db.Object> = []
+            for row in db.objects_after(conn, after)? {
+                if db.get_object(conn, row.hash)? is .Some(object) { out.push(object.clone()) }
+            }
+            out
+        }?
+        if objects.is_empty() { break }
+        after = objects[objects.len() - 1].store_path_hash.clone()
+        let updates: Vec<(str, Vec<str>)> = []
+        for object in objects {
+            if !narinfo.verify(object, server.cfg.store_dir, server.keys) {
+                std.Log.warn("refusing to re-sign ${object.store_path_hash}: no existing signature verifies")
+                refused += 1
+                continue
+            }
+            let sigs = narinfo.sign(object, server.cfg.store_dir, server.keys)
+            if sigs != object.sigs { updates.push((object.store_path_hash.clone(), sigs)) }
+        }
+        resigned += updates.len()
+        with_db(server) { conn => conn.immediate() { for (hash, sigs) in updates { db.update_sigs(conn, hash, sigs)? } }? }?
+    }
+    "{\"resign\":{\"resigned\":$resigned,\"refused\":$refused}}"
+}
+
+/// A row that disagrees with S3.
+priv struct Finding {
+    row: db.Brief
+    /// The Blob's size, or `.None` when there is no Blob.
+    s3_size: Option<i64>
+}
+
+/// Checks that every row has its Blob, and with `repair` deletes the rows that do not. `repair` is
+/// `no`, `live`, or `quiesced`, which first refuses new uploads and waits for those running.
+priv fn fsck(server: Server, verify_sizes: bool, repair: str) -> str
+    needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
+{
+    match repair {
+        "no" | "live" => fsck_now(server, verify_sizes, repair == "live", "null")?,
+        "quiesced" => server.flights.quiesced() {
+            let drained = server.flights.drain(std.sys.Clock.now() + QUIESCE_NS)
+            fsck_now(server, verify_sizes, drained, if drained { "true" } else { "false" })?
+        }?,
+        _ => fail Error { msg: "bad request" },
+    }
+}
+
+priv fn fsck_now(server: Server, verify_sizes: bool, repair: bool, drained: str) -> str
+    needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
+{
+    garret.Metrics.add(.FsckRuns, 1)
+    let now = garret.unix_now()
+    let grace = server.cfg.orphan_grace_secs.to_i64()
+    let findings: Vec<Finding> = []
+    let orphans: Vec<str> = []
+    walk(server) { blob, row =>
+        match row {
+            .None => if blob is .Some(b) && is_orphan(server, b) { orphans.push(garret.blob_key(b.hash)) },
+            .Some(r) => {
+                let s3_size: Option<i64> = match blob { .Some(b) => .Some(b.size), .None => .None }
+                let agrees = match s3_size { .Some(size) => !verify_sizes || size == r.file_size, .None => false }
+                // One in flight or this young may be a push landing since the listing, not drift.
+                if !agrees && now - r.created_at >= grace && !server.flights.contains(r.hash) { findings.push(Finding { row: r.clone(), s3_size }) }
+            },
+        }
+    }?
+    let dangling = std.bytes.Bytes.new()
+    let mismatched = std.bytes.Bytes.new()
+    let (dangling_count, mismatched_count): (i64, i64) = (0, 0)
+    for f in findings {
+        let who = "{\"store_path_hash\":\"${f.row.hash}\",\"name\":${std.json.encode(f.row.name)}"
+        match f.s3_size {
+            .None => {
+                if dangling_count > 0 { dangling.push_str(",") }
+                dangling.push_str("$who}")
+                dangling_count += 1
+            },
+            .Some(size) => {
+                if mismatched_count > 0 { mismatched.push_str(",") }
+                mismatched.push_str("$who,\"db_size\":${f.row.file_size},\"s3_size\":$size}")
+                mismatched_count += 1
+            },
+        }
+    }
+    garret.Metrics.set(.FsckDangling, dangling_count)
+    garret.Metrics.set(.FsckMismatches, mismatched_count)
+    garret.Metrics.set(.FsckOrphans, orphans.len().to_i64())
+    let repaired: u64 = 0
+    if repair {
+        for f in findings {
+            // Only the row the walk saw: a re-push rewrites `created_at`, and its Blob is back.
+            let deleted = with_db(server) { conn =>
+                db.created_at(conn, f.row.hash)? == .Some(f.row.created_at) && db.delete_object(conn, f.row.hash)? is .Some(_)
+            } catch { e => fail Error { msg: e.msg } }
+            if deleted {
+                repaired += 1
+                garret.Metrics.add(if f.s3_size is .None { .RepairedDangling } else { .RepairedMismatch }, 1)
+            }
+        }
+    }
+    "{\"fsck\":{\"dangling\":[${dangling.into_str_lossy()}],\"size_mismatches\":[${mismatched.into_str_lossy()}],\"orphans\":${std.json.encode(orphans)},\"repaired\":$repaired,\"quiesce_drained\":$drained}}"
+}
+
+/// Writes a consistent copy of the database to `dest` while both servers keep running, on a
+/// connection of its own so pushes never wait for it. Answers its size.
+priv fn backup(server: Server, dest: str) -> u64 needs { sqlite.C, std.sys.Fs } fails { Error } {
+    // Created here rather than by SQLite: this refuses to overwrite anything, a planted symlink
+    // included, and the copy is private from its first byte. `VACUUM INTO` takes an empty file.
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dest), std.sys.OpenHow.CreateNew, 0o600) catch { e => fail Error { msg: "creating $dest: $e" } }
+    let copied = try {
+        vacuum_into(server.cfg.db_path, dest) catch { e => fail Error { msg: "writing $dest: ${e.msg}" } }
+        // A copy that a crash can lose is no backup.
+        sync_file(fd, dest) catch { e => fail Error { msg: "syncing $dest: $e" } }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    // Ours, and incomplete: without it a retry can use the same path.
+    if copied is .Err(_) { let _ = try std.sys.Fs.remove(dest) }
+    copied?
+}
+
+priv fn vacuum_into(source: str, dest: str) needs { sqlite.C } fails { sqlite.Error } {
+    let conn = db.connect(source, false)?
+    defer conn.close()
+    let st = conn.prepare("VACUUM INTO ?1")?
+    defer st.close()
+    st.bind_text(1, dest)
+    st.run()?
+}
+
+/// Flushes a new file and its directory entry, and answers its size.
+priv fn sync_file(fd: std.os.Fd, path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync(fd, .Stable)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path[..path.rfind("/") ?? 0]))?
+    std.sys.Fs.size(fd)?
+}

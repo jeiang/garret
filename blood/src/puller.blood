@@ -12,6 +12,8 @@ priv const BUMP_FLUSH_NS: u64 = 5_000_000_000
 priv const BUMP_BUSY_MS: u64 = 1000
 /// Most distinct Objects one flush window may queue.
 priv const BUMP_QUEUE_MAX: u64 = 100_000
+/// How long a stopping server waits for replies still being written.
+priv const DRAIN_NS: u64 = 10_000_000_000
 priv const TEXT: str = "Content-Type: text/plain; charset=utf-8\r\n"
 
 /// What every thread shares.
@@ -56,7 +58,7 @@ priv fn respond(server: Server, mut seat: Seat, rx: [u8], head: http.RequestHead
     let started = std.sys.Clock.now()
     let path = http.path_bytes(rx, head)
     if internal {
-        garret.serve_internal(path, mut reply)
+        garret.serve_internal("puller", path, mut reply)
         return .Keep
     }
     let read = head.method is .Get | .Head
@@ -230,9 +232,13 @@ priv fn note_hit(server: Server, mut seat: Seat, hash: [u8], last_accessed: i64,
     let _ = seat.seen.insert(key)
 }
 
-/// Writes queued bumps every few seconds, off the request path, until shutdown.
-priv fn flush_bumps(server: Server) needs { sqlite.C, garret.Metrics, std.sys.Clock, std.Log } {
+/// Writes queued bumps every few seconds, off the request path, until shutdown. It also keeps the
+/// issuer's keys fresh.
+priv fn flush_bumps(server: Server, verifier: Option<oidc.Verifier>)
+    needs { sqlite.C, garret.Metrics, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.Log }
+{
     while !server.stopping.wait_timeout(BUMP_FLUSH_NS) {
+        if verifier is .Some(v) { v.maintain() }
         let batch = server.bumps.with { mut pending => std.mem.take(mut pending) }
         if batch.is_empty() { continue }
         garret.Metrics.set(.BumpQueueDepth, 0)
@@ -309,14 +315,14 @@ priv fn start() needs { std.sys.Host, std.os.Libc, garret.Sys, sqlite.C, std.tas
         garret.notify_ready()
         scope {
             let database = fork { await_database(server) }
-            let flusher = fork { flush_bumps(server) }
+            let flusher = fork { flush_bumps(server, verifier) }
             let slow = fork {
                 std.tasks.parallel_for(WORKERS) { _ =>
                     if (try serve.work(jobs) { mut call, mut _waiter => answer_slow(server, verifier, mut call) }) is .Err(e) { garret.die("worker failed: $e") }
                 }
             }
             std.tasks.parallel_for(loops) { i =>
-                run_loop(server, serve.Doors { public, internal: if i == 0 { .Some(internal) } else { .None }, stop }, jobs)
+                run_loop(server, serve.Doors { public, internal: if i == 0 { .Some(internal) } else { .None }, stop, drain_ns: DRAIN_NS }, jobs)
             }
             jobs.close()
             server.stopping.notify_all()
