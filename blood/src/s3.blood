@@ -130,3 +130,19 @@ priv fn push_hex(mut out: std.bytes.Bytes, digest: [u8]) {
         out.push_byte(HEX[b & 15])
     }
 }
+
+/// What an S3 error reply says about itself, for the log: its error code and request id.
+pub fn error_detail(reply: client.Reply) -> str {
+    let out = ""
+    let code = element(reply.body.clone().into_str_lossy(), "Code")
+    if !code.is_empty() { out.push(", S3 error code ${garret.log_safe(code)}") }
+    if reply.header("x-amz-request-id") is .Some(id) { out.push(", x-amz-request-id ${garret.log_safe(id)}") }
+    out
+}
+
+/// The text of the first `<name>` element of `xml`, or `""`.
+priv fn element(xml: str, name: str) -> str {
+    let from = (xml.find("<$name>") ?? return "") + name.len() + 2
+    let rest = xml[from..].clone()
+    rest[..rest.find("</$name>") ?? 0].clone()
+}

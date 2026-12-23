@@ -1,0 +1,108 @@
+namespace browse
+
+priv fn memory() -> sqlite.Db needs { sqlite.C } fails { sqlite.Error } {
+    let conn = db.connect(":memory:", true)?
+    db.migrate(conn)?
+    conn
+}
+
+priv fn put(conn: sqlite.Db, c: str, name: str, refs: [str], now: i64) needs { sqlite.C } fails { sqlite.Error } {
+    db.insert_object(conn, db.Object { name: name.clone(), store_path: "/nix/store/${db.h(c)}-$name", ..db.fixture(c, refs) }, now)?
+}
+
+/// `node` as text: its letter, `!` when missing, `~` when truncated, then its children.
+priv fn shape(node: TreeNode) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(node.hash[..1])
+    if node.missing { out.push_str("!") }
+    if node.truncated { out.push_str("~") }
+    if !node.children.is_empty() {
+        out.push_str("(")
+        for child in node.children { out.push_str(shape(child)) }
+        out.push_str(")")
+    }
+    out.into_str_lossy()
+}
+
+priv fn tree_shape(conn: sqlite.Db, c: str) -> str needs { sqlite.C } fails { sqlite.Error } {
+    match tree(conn, db.h(c))? { .Some(node) => shape(node), .None => "none" }
+}
+
+priv fn names(conn: sqlite.Db, query: str) -> Vec<str> needs { sqlite.C } fails { sqlite.Error } {
+    let out: Vec<str> = []
+    for o in list(conn, .Some(query.clone()), 10, Cursor.first())?.objects { out.push(o.name.clone()) }
+    out
+}
+
+test "listing pages without skipping or repeating" {
+    provide { sqlite.C } {
+        let conn = memory()?
+        // b and c share a timestamp and the page boundary falls between them.
+        put(conn, "a", "a", [], 100)?
+        put(conn, "b", "b", [], 101)?
+        put(conn, "c", "c", [], 101)?
+        put(conn, "d", "d", [], 102)?
+        let first = list(conn, .None, 2, Cursor.first())?
+        let second = list(conn, .None, 2, Cursor.parse(first.next_cursor ?? "") ?? Cursor.first())?
+        let seen: Vec<str> = []
+        for o in first.objects { seen.push(o.name.clone()) }
+        for o in second.objects { seen.push(o.name.clone()) }
+        assert seen == ["d", "b", "c", "a"] && second.next_cursor is .None
+        assert Cursor.parse("garbage") is .None && Cursor.parse("x:abc") is .None && Cursor.parse("100:abc") is .Some(_)
+        conn.close()
+    }
+}
+
+test "the listing walks an index instead of sorting" {
+    provide { sqlite.C } {
+        let conn = memory()?
+        let st = conn.prepare("EXPLAIN QUERY PLAN $LIST")?
+        for step in st.all({ row => row.text(3) })? { assert !step.contains("TEMP B-TREE") }
+        st.close()
+        conn.close()
+    }
+}
+
+test "a search is a literal substring match" {
+    provide { sqlite.C } {
+        let conn = memory()?
+        for (c, name) in [("a", "50%-off"), ("b", "500-off"), ("c", "a_b"), ("d", "axb"), ("f", "back\\slash"), ("g", "backslash")] { put(conn, c, name, [], 100)? }
+        assert names(conn, "0%")? == ["50%-off"]
+        assert names(conn, "a_")? == ["a_b"]
+        assert names(conn, "k\\s")? == ["back\\slash"]
+        assert names(conn, "nothing")?.is_empty()
+        conn.close()
+    }
+}
+
+test "a tree expands each path once and marks what is missing" {
+    provide { sqlite.C } {
+        let conn = memory()?
+        // a refers to itself, b and c; b to c and to d, which the cache lacks.
+        put(conn, "a", "root", ["a", "b", "c"], 100)?
+        put(conn, "b", "mid", ["c", "d"], 100)?
+        put(conn, "c", "shared", [], 100)?
+        assert tree_shape(conn, "a")? == "a(b(cd!)c~)"
+        put(conn, "x", "x", ["y"], 100)?
+        put(conn, "y", "y", ["x"], 100)?
+        assert tree_shape(conn, "x")? == "x(y(x~))"
+        assert tree_shape(conn, "z")? == "none"
+        let back = referrers(conn, db.h("c"))?
+        assert back.len() == 2 && back[0].name == "mid" && back[1].name == "root"
+        conn.close()
+    }
+}
+
+test "the JSON clients parse is stable" {
+    provide { sqlite.C } {
+        let conn = memory()?
+        let (a, b) = (db.h("a"), db.h("b"))
+        db.insert_object(conn, db.Object { file_hash: .Some("sha256:y"), sigs: ["k:c2ln"], pushed_by: .Some("i#me"), ..db.fixture("a", ["b"]) }, 100)?
+        db.pin(conn, "release", a, .Some(50), 10)?
+        assert std.json.encode(db.get_object(conn, a)?) == "{\"store_path_hash\":\"$a\",\"store_path\":\"/nix/store/$a-thing\",\"name\":\"thing\",\"nar_hash\":\"sha256:x\",\"nar_size\":10,\"file_hash\":\"sha256:y\",\"file_size\":5,\"deriver\":null,\"ca\":null,\"references\":[\"$b-dep\"],\"sigs\":[\"k:c2ln\"],\"pushed_by\":\"i#me\"}"
+        assert std.json.encode(list(conn, .None, 1, Cursor.first())?) == "{\"objects\":[{\"hash\":\"$a\",\"name\":\"thing\",\"store_path\":\"/nix/store/$a-thing\",\"nar_size\":10,\"file_size\":5,\"created_at\":100}],\"next_cursor\":null}"
+        assert std.json.encode(tree(conn, a)?) == "{\"hash\":\"$a\",\"name\":\"thing\",\"missing\":false,\"truncated\":false,\"children\":[{\"hash\":\"$b\",\"name\":\"$b-dep\",\"missing\":true,\"truncated\":false,\"children\":[]}]}"
+        assert std.json.encode(pins(conn)?) == "[{\"name\":\"release\",\"store_path_hash\":\"$a\",\"store_path\":\"/nix/store/$a-thing\",\"expires_at\":50,\"created_at\":10}]"
+        conn.close()
+    }
+}

@@ -1,0 +1,146 @@
+/// Browse queries behind the Puller's `/api/v1` routes, each answered from an index.
+namespace browse
+
+/// Page size when a listing names none, and the largest one it returns.
+pub const DEFAULT_LIMIT: i64 = 50
+priv const MAX_LIMIT: i64 = 500
+/// Levels below the root a tree expands.
+priv const TREE_DEPTH: u64 = 64
+
+/// One Object in a listing: the fields the browse UI shows, nothing heavier.
+@derive(std.Json, Eq, Show)
+pub struct Summary {
+    pub hash: str
+    pub name: str
+    pub store_path: str
+    pub nar_size: i64
+    pub file_size: i64
+    pub created_at: i64
+}
+
+/// One page of a listing, newest first.
+@derive(std.Json, Eq, Show)
+pub struct Page {
+    pub objects: Vec<Summary>
+    /// Opaque; pass it back as `cursor` for the next page. Absent at the end.
+    pub next_cursor: Option<str>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TreeNode {
+    pub hash: str
+    /// The reference basename; at the root, the Object's name.
+    pub name: str
+    /// Absent from the cache: shown, but marked.
+    pub missing: bool
+    /// Already expanded elsewhere in this tree.
+    pub truncated: bool
+    pub children: Vec<TreeNode>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Pin {
+    pub name: str
+    pub store_path_hash: str
+    pub store_path: str
+    pub expires_at: Option<i64>
+    pub created_at: i64
+}
+
+/// Where the next page starts: the last row's `created_at:hash`, strictly ordered even when
+/// timestamps collide.
+@derive(Eq, Show)
+pub struct Cursor {
+    pub created_at: i64
+    pub hash: str
+}
+
+/// The start of a listing.
+pub fn Cursor.first() -> Cursor { Cursor { created_at: std.i64.MAX, hash: "" } }
+
+/// `.None` for text no listing handed out, so a malformed cursor is an error rather than a restart
+/// at page 1.
+pub fn Cursor.parse(text: str) -> Option<Cursor> {
+    let at = text.find(":") ?? return .None
+    let created_at = std.num.parse_i64(text[..at]) ?? return .None
+    .Some(Cursor { created_at, hash: text[at + 1..].clone() })
+}
+
+priv const SUMMARY: str = "SELECT o.store_path_hash, o.name, o.store_path, o.nar_size, o.file_size, o.created_at"
+
+/// The listing. Its order is exactly the `objects_created` index, so a page walks the index and stops
+/// instead of sorting every row.
+priv const LIST: str = "$SUMMARY FROM objects o
+    WHERE (?1 IS NULL OR o.name LIKE ?1 ESCAPE '\\') AND (o.created_at < ?2 OR (o.created_at = ?2 AND o.store_path_hash > ?3))
+    ORDER BY o.created_at DESC, o.store_path_hash ASC LIMIT ?4"
+
+priv fn read_summary(row: sqlite.Stmt) -> Summary needs { sqlite.C } {
+    Summary { hash: row.text(0), name: row.text(1), store_path: row.text(2), nar_size: row.int(3), file_size: row.int(4), created_at: row.int(5) }
+}
+
+/// The page after `after`. `query` matches a literal part of the name.
+pub fn list(db: sqlite.Db, query: Option<str>, limit: i64, after: Cursor) -> Page needs { sqlite.C } fails { sqlite.Error } {
+    let limit = std.num.min(std.num.max(limit, 1), MAX_LIMIT)
+    let st = db.prepare(LIST)?
+    defer st.close()
+    st.bind_opt_text(1, match query { .Some(q) => .Some("%${q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}%"), .None => .None })
+    st.bind_int(2, after.created_at)
+    st.bind_text(3, after.hash)
+    // One row more than asked for tells whether another page exists.
+    st.bind_int(4, limit + 1)
+    let objects = st.all({ row => read_summary(row) })?
+    if objects.len().to_i64() <= limit { return Page { objects, next_cursor: .None } }
+    objects.truncate(limit.to_u64())
+    let last = objects[objects.len() - 1]
+    Page { next_cursor: .Some("${last.created_at}:${last.hash}"), objects }
+}
+
+/// A node's references and whether each is cached: one range of the primary key, already in
+/// reference order, and one lookup per edge. A path is not its own dependency.
+priv const CHILDREN: str = "SELECT r.reference, r.reference_hash, o.store_path_hash IS NULL
+    FROM object_refs r LEFT JOIN objects o ON o.store_path_hash = r.reference_hash
+    WHERE r.referrer = ?1 AND r.reference_hash != ?1 ORDER BY r.reference"
+
+/// The dependency tree. Each path expands where it first occurs; references the cache lacks are
+/// shown but marked.
+pub fn tree(db: sqlite.Db, hash: str) -> Option<TreeNode> needs { sqlite.C } fails { sqlite.Error } {
+    let st = db.prepare("SELECT name FROM objects WHERE store_path_hash = ?1")?
+    defer st.close()
+    st.bind_text(1, hash)
+    if !st.step()? { return .None }
+    let root = TreeNode { hash: hash.clone(), name: st.text(0), missing: false, truncated: false, children: [] }
+    let edges = db.prepare(CHILDREN)?
+    defer edges.close()
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert(hash.clone())
+    expand(edges, mut root, mut seen, TREE_DEPTH)?
+    .Some(root)
+}
+
+priv fn expand(edges: sqlite.Stmt, mut node: TreeNode, mut seen: Set<str>, depth: u64) needs { sqlite.C } fails { sqlite.Error } {
+    if depth == 0 { return }
+    edges.bind_text(1, node.hash)
+    node.children = edges.all({ row => TreeNode { hash: row.text(1), name: row.text(0), missing: row.int(2) == 1, truncated: false, children: [] } })?
+    edges.reset()
+    for i in 0..node.children.len() {
+        node.children[i].truncated = !seen.insert(node.children[i].hash.clone())
+        if !node.children[i].truncated && !node.children[i].missing { expand(edges, mut node.children[i], mut seen, depth - 1)? }
+    }
+}
+
+/// Every Object that refers to `hash`, by name.
+pub fn referrers(db: sqlite.Db, hash: str) -> Vec<Summary> needs { sqlite.C } fails { sqlite.Error } {
+    let st = db.prepare("$SUMMARY FROM object_refs r JOIN objects o ON o.store_path_hash = r.referrer
+        WHERE r.reference_hash = ?1 AND r.referrer != ?1 ORDER BY o.name")?
+    defer st.close()
+    st.bind_text(1, hash)
+    st.all({ row => read_summary(row) })?
+}
+
+/// Every pin, expired ones included: hiding one would hide why a release was evicted.
+pub fn pins(db: sqlite.Db) -> Vec<Pin> needs { sqlite.C } fails { sqlite.Error } {
+    let st = db.prepare("SELECT p.name, p.store_path_hash, o.store_path, p.expires_at, p.created_at
+        FROM pins p JOIN objects o ON o.store_path_hash = p.store_path_hash ORDER BY p.name")?
+    defer st.close()
+    st.all({ row => Pin { name: row.text(0), store_path_hash: row.text(1), store_path: row.text(2), expires_at: row.opt_int(3), created_at: row.int(4) } })?
+}

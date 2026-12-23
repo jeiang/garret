@@ -13,7 +13,6 @@ priv const FETCH_NS: u64 = 10_000_000_000
 /// Requests that may wait for one fetch. A hung issuer must not hold every worker.
 priv const MAX_WAITING: u64 = 8
 priv const MAX_DOCUMENT: u64 = 1_048_576
-priv const MAX_REASON: u64 = 256
 
 /// Why a request was refused. The reasons are for the log, escaped and bounded, never for the caller.
 @derive(Eq, Show)
@@ -24,6 +23,19 @@ pub enum Rejection {
     Invalid { why: str },
     /// A verified token that an issuer's policy refuses, and always will.
     Refused { why: str },
+}
+
+/// Why, for the log.
+pub fn Rejection.reason(r: Rejection) -> str {
+    match r { .Missing => "no bearer token", .Invalid { why } | .Refused { why } => why.clone() }
+}
+
+/// Answers a refused request: `403` when a policy refuses the identity for good, so clients neither
+/// renew nor retry, and otherwise `401`. The body is already in the reply.
+pub fn Rejection.send(r: Rejection, mut call: serve.Call, content_type: str) -> u16 needs { std.sys.Clock } {
+    let status: u16 = if r is .Refused(_) { 403 } else { 401 }
+    call.send(status, if status == 401 { "WWW-Authenticate: Bearer\r\nContent-Type: $content_type\r\n" } else { "Content-Type: $content_type\r\n" })
+    status
 }
 
 priv struct Key {
@@ -93,7 +105,7 @@ pub fn Verifier.check(v: Verifier, authorization: Option<str>) -> str
     match move verdict {
         .Ok(subject) => subject,
         .Err(r) => {
-            let why = escape(r.why)
+            let why = garret.log_safe(r.why)
             if r.outcome == "unauthorized" { fail Rejection.Refused { why } } else { fail Rejection.Invalid { why } }
         },
     }
@@ -358,18 +370,4 @@ priv fn allows_exactly(allowed: Vec<str>, claim: Option<str>) -> bool {
 /// Trailing-`*` globs only: enough for `refs/heads/main` and `refs/tags/*`.
 priv fn ref_matches(pattern: str, value: str) -> bool {
     if pattern.ends_with("*") { value.starts_with(pattern[..pattern.len() - 1]) } else { pattern == value }
-}
-
-/// `why` with everything but plain ASCII escaped, and cut to a bound: it can carry token text an
-/// attacker wrote, which must not forge a log line.
-priv fn escape(why: str) -> str {
-    let out = ""
-    for c in why.chars() {
-        if out.len() >= MAX_REASON {
-            out.push("...")
-            break
-        }
-        if c >= 0x20 && c < 0x7f { out.push_scalar(c) } else { out.push("\\u{${std.text.fmt_hex_u64(c.to_u64(), 1)}}") }
-    }
-    out
 }

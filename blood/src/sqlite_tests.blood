@@ -42,3 +42,15 @@ test "an absent database is an error, not a new file" {
         assert (try Db.open("/nonexistent/garret.db", false)) is .Err(_)
     }
 }
+
+test "a statement past its deadline is interrupted" {
+    provide { std.sys.Host, C } {
+        let db = Db.open(":memory:", true)?
+        db.stop_at(std.sys.Clock.now() + 20_000_000)
+        let st = db.prepare("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT count(*) FROM n")?
+        let ran = try st.step()
+        st.close()
+        db.close()
+        assert ran is .Err(e) && e.is_timeout()
+    }
+}

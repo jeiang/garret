@@ -22,6 +22,7 @@ priv struct Server {
     ready: Atomic<bool>
     /// Last-accessed bumps waiting for the next flush.
     bumps: Mutex<Set<str>>
+    probe: Probe
     stopping: std.sync.WaitFlag
 }
 
@@ -69,6 +70,10 @@ priv fn respond(server: Server, mut seat: Seat, rx: [u8], head: http.RequestHead
         (.CacheInfo, if read { 200 } else { refuse_method(mut reply) })
     } else if path.eq(b"/ready") {
         (.Ready, if !read { refuse_method(mut reply) } else if server.ready.load(.Acquire) { answer_text(200, "ready", mut reply) } else { unavailable(mut reply) })
+    } else if path.eq(b"/ready/deep") || server.cfg.browse_oidc is .Some(_) && browse_route(path) is .Some(_) {
+        // Nothing here takes a body, and a worker must not wait for one.
+        if read && head.content_length == 0 && !head.chunked { return .HandOff }
+        (if path.eq(b"/ready/deep") { .ReadyDeep } else { .Unmatched }, refuse_method(mut reply))
     } else if std.bytes.find_byte(path, 1, path.len(), '/') == path.len() && path.len() > 1 {
         (.Narinfo, if read { serve_narinfo(server, mut seat, path[1..], started, mut reply) } else { refuse_method(mut reply) })
     } else {
@@ -110,7 +115,7 @@ priv fn seat_ready(server: Server, mut seat: Seat) -> bool needs { sqlite.C, std
 /// Degrades to a miss. A substituter's contract is bounded latency and harmless failure: nix takes a
 /// 404 to the next substituter, while a hang stalls builds and a 500 is noise.
 priv fn degrade(server: Server, mut seat: Seat, e: sqlite.Error) -> Found needs { garret.Metrics, std.sys.Clock, std.Log } {
-    if e.is_busy() {
+    if e.is_timeout() {
         garret.Metrics.add(.DegradedTimeout, 1)
         seat.skip_db_until = std.sys.Clock.now() + server.cfg.db_read_budget_ms * 1_000_000
     } else {
@@ -295,23 +300,33 @@ priv fn start() needs { std.sys.Host, std.os.Libc, garret.Sys, sqlite.C, std.tas
     let public = garret.bind(cfg.listen, "puller")?
     defer std.sys.Net.close_quiet(move public)
     let .Some(stop) = std.sys.Signals.poll_fd(signals) else { fail config.Error { msg: "signals cannot be polled here" } }
-    let server = Server { cfg, bucket, ready: Atomic.new(false), bumps: Mutex.new(Set.new()), stopping: std.sync.WaitFlag.new() }
+    let server = Server { cfg, bucket, ready: Atomic.new(false), bumps: Mutex.new(Set.new()), probe: Probe { running: std.sync.Semaphore.new(1), at_ns: Atomic.new(0), ok: Atomic.new(false) }, stopping: std.sync.WaitFlag.new() }
     let jobs: std.sync.Channel<serve.Job> = std.sync.Channel.unbounded()
-    provide { garret.Metrics.Live(garret.Cells.new(loops + 2)) } {
+    if server.cfg.browse_oidc is .None { std.Log.info("no browse_oidc configured: the browse API is not served") }
+    let verifier: Option<oidc.Verifier> = match server.cfg.browse_oidc { .Some(issuer) => .Some(oidc.Verifier.new([issuer.clone()])), .None => .None }
+    provide { garret.Metrics.Live(garret.Cells.new(loops + WORKERS + 2)) } {
         garret.Metrics.set(.StartTime, garret.unix_now())
         garret.notify_ready()
         scope {
             let database = fork { await_database(server) }
             let flusher = fork { flush_bumps(server) }
+            let slow = fork {
+                std.tasks.parallel_for(WORKERS) { _ =>
+                    if (try serve.work(jobs) { mut call, mut _waiter => answer_slow(server, verifier, mut call) }) is .Err(e) { garret.die("worker failed: $e") }
+                }
+            }
             std.tasks.parallel_for(loops) { i =>
                 run_loop(server, serve.Doors { public, internal: if i == 0 { .Some(internal) } else { .None }, stop }, jobs)
             }
+            jobs.close()
             server.stopping.notify_all()
+            slow.join_ok()
             database.join_ok()
             flusher.join_ok()
         }
     }
     jobs.close_drain { move job => job.finish(false) }
+    if move verifier is .Some(v) { v.close() }
     let Server { bumps, stopping, .. } = move server
     let _ = Mutex.into_inner(move bumps)
     stopping.close()

@@ -7,6 +7,35 @@ priv fn memory() -> sqlite.Db needs { sqlite.C } fails { sqlite.Error } {
     db
 }
 
+/// A store path hash of one repeated letter.
+pub fn h(c: str) -> str { std.text.repeat(c, 32) }
+
+/// An Object `h(c)` named `thing` of 5 stored bytes, referring to `refs` by letter.
+pub fn fixture(c: str, refs: [str]) -> Object {
+    let references: Vec<str> = []
+    for r in refs { references.push("${h(r)}-dep") }
+    Object {
+        store_path_hash: h(c), store_path: "/nix/store/${h(c)}-thing", name: "thing", nar_hash: "sha256:x", nar_size: 10,
+        file_hash: .None, file_size: 5, deriver: .None, ca: .None, references, sigs: [], pushed_by: .None,
+    }
+}
+
+/// Past the Push Grace of everything pushed at up to 1000.
+priv const LATER: i64 = garret.PUSH_GRACE + 1000
+
+/// The letters of the Objects GC may evict at `now`, in its order.
+priv fn evictable_letters(db: sqlite.Db, now: i64) -> str needs { sqlite.C } fails { sqlite.Error } {
+    let out = std.bytes.Bytes.new()
+    for c in evictable(db, 10, now)? { out.push_str(c.hash[..1]) }
+    out.into_str_lossy()
+}
+
+priv fn letters(rows: [Brief]) -> str {
+    let out = std.bytes.Bytes.new()
+    for r in rows { out.push_str(r.hash[..1]) }
+    out.into_str_lossy()
+}
+
 test "migrating twice changes nothing" {
     provide { sqlite.C } {
         let db = memory()?
@@ -33,4 +62,174 @@ test "sigs render one line each, escapes undone" {
     push_sigs(b"[\"a-1:Zm9v+/==\",\"b\\\"c:eA==\"]", mut out)
     push_sigs(b"[]", mut out)
     assert out.to_str()? == "Sig: a-1:Zm9v+/==\nSig: b\"c:eA==\n"
+}
+
+test "an object round-trips with its references sorted" {
+    provide { sqlite.C } {
+        let db = memory()?
+        let obj = Object { sigs: ["k:c2ln"], pushed_by: .Some("i#me"), ..fixture("a", ["c", "a", "b"]) }
+        insert_object(db, obj, 100)?
+        let got = get_object(db, h("a"))? ?? fixture("z", [])
+        assert got.references == ["${h("a")}-dep", "${h("b")}-dep", "${h("c")}-dep"]
+        assert got == Object { references: got.references.clone(), ..obj }
+        assert exists(db, h("a"))? && !exists(db, h("b"))? && get_object(db, h("b"))? is .None
+        db.exec("UPDATE objects SET sigs = 'not json'")?
+        assert (try get_object(db, h("a"))) is .Err(_)
+        db.close()
+    }
+}
+
+test "usage follows inserts, re-pushes and deletes" {
+    provide { sqlite.C } {
+        let db = memory()?
+        insert_object(db, fixture("a", []), 100)?
+        insert_object(db, fixture("a", []), 200)?
+        assert total_bytes(db)? == 5
+        insert_object(db, Object { file_size: 8, ..fixture("a", []) }, 300)?
+        insert_object(db, fixture("b", []), 100)?
+        assert total_bytes(db)? == 13 && object_count(db)? == 2
+        assert delete_object(db, h("a"))? == .Some(8)
+        assert delete_object(db, h("a"))? is .None
+        assert total_bytes(db)? == 5
+        db.exec("UPDATE stats SET total_bytes = 9999")?
+        assert reconcile_total_bytes(db)? == 5 && total_bytes(db)? == 5
+        db.close()
+    }
+}
+
+test "only unreferenced objects are evictable, least recently accessed first" {
+    provide { sqlite.C } {
+        let db = memory()?
+        // a refers to b and to itself; c is loose and older than a.
+        insert_object(db, fixture("a", ["a", "b"]), 300)?
+        insert_object(db, fixture("b", []), 100)?
+        insert_object(db, fixture("c", []), 200)?
+        assert evictable_letters(db, LATER)? == "ca"
+        assert evict_object(db, h("b"), LATER)? is .None
+        assert evict_object(db, h("a"), LATER)? == .Some(5)
+        assert evictable_letters(db, LATER)? == "bc"
+        db.close()
+    }
+}
+
+test "a live pin protects its whole closure and an expired one does not" {
+    provide { sqlite.C } {
+        let db = memory()?
+        insert_object(db, fixture("a", ["b"]), 100)?
+        insert_object(db, fixture("b", []), 100)?
+        pin(db, "release", h("a"), .None, 500)?
+        assert evictable_letters(db, LATER)? == ""
+        // A re-push must not drop the pin with the old row.
+        insert_object(db, fixture("a", ["b"]), 200)?
+        assert evictable_letters(db, LATER)? == ""
+        pin(db, "release", h("a"), .Some(LATER - 100), 500)?
+        assert evictable_letters(db, LATER - 200)? == "" && evictable_letters(db, LATER)? == "a"
+        assert unpin(db, "release")? && !unpin(db, "release")?
+        assert (try pin(db, "nope", h("f"), .None, 100)) is .Err(_)
+        pin(db, "release", h("a"), .None, 100)?
+        let _ = delete_object(db, h("a"))?
+        assert db.int_of("SELECT COUNT(*) FROM pins", .None)? == .Some(0)
+        db.close()
+    }
+}
+
+test "an object negotiated or referenced after the candidate snapshot is not evicted" {
+    provide { sqlite.C } {
+        let db = memory()?
+        insert_object(db, fixture("d", []), 100)?
+        assert evictable_letters(db, LATER)? == "d"
+        assert missing(db, [h("d"), h("n")], .Some(LATER))? == [h("n")]
+        assert evict_object(db, h("d"), LATER)? is .None
+        assert evictable_letters(db, LATER + garret.PUSH_GRACE - 1)? == ""
+        assert evictable_letters(db, LATER + garret.PUSH_GRACE + 1)? == "d"
+        insert_object(db, fixture("x", ["d"]), LATER)?
+        assert evict_object(db, h("d"), LATER + garret.PUSH_GRACE + 1)? is .None
+        db.close()
+    }
+}
+
+test "negotiating without a refresh leaves the push grace as it was" {
+    provide { sqlite.C } {
+        let db = memory()?
+        insert_object(db, fixture("d", []), 100)?
+        assert missing(db, [h("d")], .None)?.is_empty()
+        assert evictable_letters(db, LATER)? == "d"
+        db.close()
+    }
+}
+
+test "prune removes old closures but keeps what survivors need" {
+    provide { sqlite.C } {
+        let db = memory()?
+        let day: i64 = 86400
+        // Old root a needs b alone and shares s with the new root n. Old root p is pinned and keeps
+        // q. Old c is negotiated today, which counts as a push.
+        insert_object(db, fixture("a", ["a", "b", "s"]), 100)?
+        for c in ["b", "s", "q", "c"] { insert_object(db, fixture(c, []), 100)? }
+        insert_object(db, fixture("p", ["q"]), 100)?
+        insert_object(db, fixture("n", ["s"]), 10 * day)?
+        pin(db, "release", h("p"), .None, 100)?
+        let now = 10 * day + 1
+        let _ = missing(db, [h("c")], .Some(now))?
+        assert (try prunable(db, now - 1, now)) is .Err(_)
+        let doomed = prunable(db, 5 * day, now)?
+        assert letters(doomed) == "ab" && total_bytes(db)? == 35
+        delete_pruned(db, doomed)?
+        assert letters(objects_after(db, "")?) == "cnpqs" && total_bytes(db)? == 25
+        db.close()
+    }
+}
+
+test "prune deletes referrers before their references" {
+    provide { sqlite.C } {
+        let db = memory()?
+        insert_object(db, fixture("c", []), 100)?
+        insert_object(db, fixture("b", ["b", "c"]), 100)?
+        insert_object(db, fixture("a", ["b"]), 100)?
+        insert_object(db, fixture("d", ["c"]), 100)?
+        let doomed = objects_after(db, "")?
+        let order = std.bytes.Bytes.new()
+        for i in referrers_first(db, doomed)? { order.push_str(doomed[i].hash[..1]) }
+        let at = order.into_str_lossy()
+        assert at.len() == 4 && at.find("a")? < at.find("b")? && at.find("b")? < at.find("c")? && at.find("d")? < at.find("c")?
+        db.close()
+    }
+}
+
+test "pushed_by matches the exact subject since the cutoff" {
+    provide { sqlite.C } {
+        let db = memory()?
+        let leaked = "https://issuer#repo:o/r:ref:refs/heads/main"
+        insert_object(db, Object { pushed_by: .Some(leaked.clone()), ..fixture("a", []) }, 100)?
+        insert_object(db, Object { pushed_by: .Some(leaked.clone()), ..fixture("b", []) }, 200)?
+        insert_object(db, Object { pushed_by: .Some("$leaked-other"), ..fixture("c", []) }, 200)?
+        assert letters(pushed_by(db, leaked, 0)?) == "ab" && letters(pushed_by(db, leaked, 200)?) == "b" && letters(pushed_by(db, leaked, 201)?) == ""
+        assert letters(objects_after(db, h("a"))?) == "bc"
+        db.close()
+    }
+}
+
+test "writes wait out another connection's write lock" {
+    provide { std.sys.Host, sqlite.C, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("garret") { dir =>
+            let path = "$dir/garret.sqlite"
+            let db = connect(path, true)?
+            migrate(db)?
+            let other = connect(path, false)?
+            other.exec("BEGIN IMMEDIATE")?
+            scope {
+                let holder = fork {
+                    std.sys.Clock.sleep(std.time.millis(100))
+                    let _ = try other.exec("COMMIT")
+                }
+                let wrote = try insert_object(db, fixture("a", []), 100)
+                holder.join_ok()
+                assert wrote is .Ok(_)
+            }
+            other.close()
+            db.close()
+            // The Puller cannot create these, so the last close must leave them.
+            for file in ["$path-wal", "$path-shm"] { assert (try std.sys.Fs.stat(file)) is .Ok(_) }
+        }?
+    }
 }

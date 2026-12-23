@@ -9,6 +9,9 @@ pub shareable extern service C {
     fn errmsg(db: u64) -> u64 = "sqlite3_errmsg";
     fn extended_errcode(db: u64) -> i32 = "sqlite3_extended_errcode";
     fn busy_timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout";
+    fn progress_handler(db: u64, steps: i32, hook: std.ffi.CFn<fn(u64) -> i32>, arg: u64) = "sqlite3_progress_handler";
+    @c_symbol("garret_sqlite_past_deadline")
+    fn past_deadline_hook() -> std.ffi.CFn<fn(u64) -> i32>;
     fn changes(db: u64) -> i32 = "sqlite3_changes";
     fn file_control(db: u64, @ptr schema: [u8], op: i32, mut arg: i32) -> i32 = "sqlite3_file_control";
     fn prepare_v3(db: u64, @ptr sql: [u8], len: i32, flags: u32, mut stmt: u64, tail: u64) -> i32 = "sqlite3_prepare_v3";
@@ -30,6 +33,7 @@ pub shareable extern service C {
 pub const OK: i32 = 0
 pub const NOTFOUND: i32 = 12
 priv const BUSY: i32 = 5
+priv const INTERRUPT: i32 = 9
 priv const ROW: i32 = 100
 priv const DONE: i32 = 101
 priv const TYPE_NULL: i32 = 5
@@ -49,8 +53,9 @@ pub struct Error {
     pub msg: str
 }
 
-/// Whether another connection held a lock past the busy timeout.
-pub fn Error.is_busy(e: Error) -> bool { e.code & 0xff == BUSY }
+/// Whether the statement ran out of time: another connection held a lock past the busy timeout, or
+/// the deadline of [[Db.stop_at]] passed.
+pub fn Error.is_timeout(e: Error) -> bool { e.code & 0xff == BUSY || e.code == INTERRUPT }
 
 /// One connection, used by one thread at a time.
 pub struct Db { priv raw: u64 }
@@ -108,6 +113,14 @@ pub fn Db.prepare(db: Db, sql: str) -> Stmt needs { C } fails { Error } {
 
 /// How long a call waits on another connection's lock before it fails busy.
 pub fn Db.busy_timeout(db: Db, ms: u64) needs { C } { let _ = C.busy_timeout(db.raw, ms.to_i32()) }
+
+/// Makes statements that run past `deadline`, in monotonic nanoseconds, fail as interrupted.
+pub fn Db.stop_at(db: Db, deadline: u64) needs { C } { C.progress_handler(db.raw, 1000, C.past_deadline_hook(), deadline) }
+
+/// SQLite calls this every thousand steps of a statement and stops it on a non-zero answer. The
+/// hook's one argument is the deadline itself.
+@c_fn("garret_sqlite_past_deadline")
+pub fn past_deadline(deadline: u64) -> i32 { provide { std.sys.Host } { if std.sys.Clock.now() >= deadline { 1 } else { 0 } } }
 
 /// Rows the last INSERT, UPDATE or DELETE changed.
 pub fn Db.changes(db: Db) -> i64 needs { C } { C.changes(db.raw).to_i64() }
@@ -194,4 +207,19 @@ pub fn Stmt.opt_text(st: Stmt, col: i32) -> Option<str> needs { C } {
 
 pub fn Stmt.opt_int(st: Stmt, col: i32) -> Option<i64> needs { C } {
     if st.is_null(col) { .None } else { .Some(st.int(col)) }
+}
+
+/// Every row left, each through `read`.
+pub fn Stmt.all<T>(st: Stmt, read: (Stmt) -> T from { read }) -> Vec<T> needs { C } fails { Error } {
+    let out: Vec<T> = []
+    while st.step()? { out.push(read(st)) }
+    out
+}
+
+/// The first column of the first row of `sql`, with `text` bound to `?1` when there is one.
+pub fn Db.int_of(db: Db, sql: str, text: Option<view str>) -> Option<i64> needs { C } fails { Error } {
+    let st = db.prepare(sql)?
+    defer st.close()
+    if text is .Some(s) { st.bind_text(1, s) }
+    if st.step()? { .Some(st.int(0)) } else { .None }
 }

@@ -1,0 +1,178 @@
+/// The Puller's requests that may wait: deep readiness and the browse API. Workers answer them, so a
+/// slow query or S3 read never holds up a pull.
+namespace puller
+
+/// Most requests answered at once.
+priv const WORKERS: u64 = 4
+/// How long a browse query may run before it answers 503.
+priv const BROWSE_NS: u64 = 10_000_000_000
+/// How long a deep-readiness answer is reused: however hard `/ready/deep` is hit, it costs at most
+/// one S3 read per window.
+priv const PROBE_TTL_NS: u64 = 30_000_000_000
+priv const PROBE_TIMEOUT_NS: u64 = 5_000_000_000
+
+/// The last probe of the S3 read path.
+priv struct Probe {
+    /// Held across a probe, so concurrent requests share one.
+    running: std.sync.Semaphore
+    /// When it was last taken; `0` before the first.
+    at_ns: Atomic<u64>
+    ok: Atomic<bool>
+}
+
+/// The browse endpoint `path` names, and the hash in it.
+priv fn browse_route(path: [u8]) -> Option<(garret.Route, [u8])> from { path } {
+    if path.eq(b"/api/v1/objects") { return .Some((.Objects, path[..0])) }
+    if path.eq(b"/api/v1/pins") { return .Some((.Pins, path[..0])) }
+    if !path.starts_with(b"/api/v1/objects/") { return .None }
+    let end = std.bytes.find_byte(path, 16, path.len(), '/')
+    if end == 16 { return .None }
+    let hash = path[16..end]
+    if end == path.len() { .Some((.Object, hash)) }
+    else if path[end..].eq(b"/tree") { .Some((.ObjectTree, hash)) }
+    else if path[end..].eq(b"/referrers") { .Some((.ObjectReferrers, hash)) }
+    else { .None }
+}
+
+/// Answers one handed-off request.
+priv fn answer_slow(server: Server, verifier: Option<oidc.Verifier>, mut call: serve.Call)
+    needs { sqlite.C, garret.Metrics, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.Log }
+{
+    let started = std.sys.Clock.now()
+    let method = call.head.method
+    let route = garret.Route.ReadyDeep
+    let hash = ""
+    if browse_route(call.path()) is .Some((found, part)) {
+        route = found
+        hash = std.text.from_utf8_lossy(part)
+    }
+    let status = match verifier {
+        .Some(v) if !(route is .ReadyDeep) => browse_request(server, v, mut call, route, hash),
+        _ => ready_deep(server, mut call),
+    }
+    garret.Metrics.request(route, method, status, std.sys.Clock.now() - started)
+}
+
+priv fn send_text(mut call: serve.Call, status: u16, body: str) -> u16 needs { std.sys.Clock } {
+    call.reply.body.push_str(body)
+    call.send(status, TEXT)
+    status
+}
+
+/// Deep readiness: `/ready`, plus one real read through the presigned-URL path a substituter follows.
+/// Presigning only signs, so revoked credentials or an S3 outage fail neither `/ready` nor a NAR
+/// redirect; only a fetch shows them.
+priv fn ready_deep(server: Server, mut call: serve.Call) -> u16
+    needs { sqlite.C, garret.Metrics, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.Log }
+{
+    if !server.ready.load(.Acquire) { return send_text(mut call, 503, "database not ready") }
+    let ok = server.probe.running.with_permit(1) {
+        let last = server.probe.at_ns.load(.Relaxed)
+        if last == 0 || std.sys.Clock.now() - last >= PROBE_TTL_NS {
+            let started = std.sys.Clock.now()
+            let read = try probe_read(server, started + PROBE_TIMEOUT_NS)
+            garret.Metrics.add(if read is .Ok(_) { .ProbeOk } else { .ProbeFailed }, 1)
+            garret.Metrics.observe(.Probe, std.sys.Clock.now() - started)
+            if read is .Err(client.Error { msg, .. }) { std.Log.warn("deep readiness: $msg") }
+            server.probe.ok.store(read is .Ok(_), .Relaxed)
+            server.probe.at_ns.store(std.sys.Clock.now(), .Relaxed)
+        }
+        server.probe.ok.load(.Relaxed)
+    }
+    if ok { send_text(mut call, 200, "ready") } else { send_text(mut call, 503, "S3 read path failing") }
+}
+
+/// Fetches the first byte of the most recently accessed Blob through a presigned URL. An empty cache
+/// has nothing to read, so it passes.
+priv fn probe_read(server: Server, deadline: u64)
+    needs { sqlite.C, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } fails { client.Error }
+{
+    let newest = read_db(server, deadline) { conn => db.most_recently_accessed(conn)? } catch { e => fail client.Error { kind: .Response, msg: "database read: ${e.msg}" } }
+    let .Some(hash) = newest else { return }
+    let url = std.bytes.Bytes.new()
+    let presigner = s3.Presigner.new(server.bucket, server.cfg.presign_ttl_secs)
+    presigner.push_url("nar/", "$hash${garret.NAR_SUFFIX}", std.sys.Clock.wall(), mut url)
+    let reply = client.get(url.into_str_lossy(), "Range: bytes=0-0\r\n", 65_536, deadline)?
+    if reply.is_ok() { return }
+    // The URL carries a live signature, so nothing of it goes into the log.
+    fail client.Error { kind: .Response, msg: "presigned GET answered ${reply.status}${s3.error_detail(reply)}" }
+}
+
+/// Runs `read` on a connection of its own, interrupted at `deadline`.
+priv fn read_db<T>(server: Server, deadline: u64, read: (sqlite.Db) -> T from { read } fails E) -> T needs { sqlite.C } fails { sqlite.Error, E } {
+    let conn = db.connect(server.cfg.db_path, false)?
+    defer conn.close()
+    conn.stop_at(deadline)
+    read(conn)?
+}
+
+priv fn browse_request(server: Server, verifier: oidc.Verifier, mut call: serve.Call, route: garret.Route, hash: str) -> u16
+    needs { sqlite.C, garret.Metrics, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.Log }
+{
+    let started = std.sys.Clock.now()
+    let checked = try verifier.check(call.header("authorization"))
+    if checked is .Err(rejection) {
+        garret.Metrics.add(if rejection is .Missing { .BrowseNoBearer } else { .BrowseRejected }, 1)
+        // Debug, because any client can cause this line.
+        if !(rejection is .Missing) { std.Log.debug("rejected browse token: ${rejection.reason()}") }
+        call.reply.body.push_str(if rejection is .Refused(_) { "not authorized" } else { "unauthorized" })
+        return rejection.send(mut call, "text/plain; charset=utf-8")
+    }
+    if !server.ready.load(.Acquire) { return send_text(mut call, 503, "database not ready") }
+    let listing = Listing {}
+    if route is .Objects {
+        listing = Listing.parse(http.query_text(call.head_bytes, call.head)) ?? return send_text(mut call, 400, "malformed query")
+    }
+    garret.Metrics.add(match route {
+        .Objects => .BrowseObjects,
+        .Object => .BrowseObject,
+        .ObjectTree => .BrowseTree,
+        .ObjectReferrers => .BrowseReferrers,
+        _ => .BrowsePins,
+    }, 1)
+    let found = try read_db(server, started + BROWSE_NS) { conn =>
+        match route {
+            .Objects => Option<str>.Some(std.json.encode(browse.list(conn, listing.query, listing.limit, listing.after)?)),
+            .Object => match db.get_object(conn, hash)? { .Some(object) => Option<str>.Some(std.json.encode(object)), .None => Option<str>.None },
+            .ObjectTree => match browse.tree(conn, hash)? { .Some(tree) => Option<str>.Some(std.json.encode(tree)), .None => Option<str>.None },
+            .ObjectReferrers => Option<str>.Some(std.json.encode(browse.referrers(conn, hash)?)),
+            _ => Option<str>.Some(std.json.encode(browse.pins(conn)?)),
+        }
+    }
+    match found {
+        .Ok(.Some(json)) => {
+            call.reply.body.push_str(json)
+            call.send(200, "Content-Type: application/json\r\n")
+            200
+        },
+        .Ok(.None) => {
+            call.send(404, "")
+            404
+        },
+        .Err(e) => {
+            std.Log.error("browse ${route.name()}: ${e.msg}")
+            if e.is_timeout() { return send_text(mut call, 503, "browse query timed out") }
+            call.send(500, "")
+            500
+        },
+    }
+}
+
+/// The query of a listing request.
+priv struct Listing {
+    query: Option<str> = .None
+    limit: i64 = browse.DEFAULT_LIMIT
+    after: browse.Cursor = browse.Cursor.first()
+}
+
+/// `.None` for a malformed `limit` or `cursor`.
+priv fn Listing.parse(raw: str) -> Option<Listing> {
+    let out = Listing {}
+    let pairs = http.parse_query_pairs(raw) ?? return .None
+    for (key, value) in pairs {
+        if key == "q" { out.query = .Some(value.clone()) }
+        else if key == "limit" { out.limit = std.num.min(std.num.parse_u64(value) ?? return .None, 1000).to_i64() }
+        else if key == "cursor" { out.after = browse.Cursor.parse(value) ?? return .None }
+    }
+    .Some(out)
+}

@@ -165,8 +165,3 @@ test "a reusable workflow called from another repository is refused" {
     assert gate(cfg, Claims { repository: .None, ..github() }) == "job_workflow_ref"
     assert gate(cfg, Claims { repository: .Some("o/r2"), ..github() }) == "job_workflow_ref"
 }
-
-test "logged reasons cannot forge lines and are bounded" {
-    assert escape("a\nb\x1b[31m\u{202e}") == "a\\u{a}b\\u{1b}[31m\\u{202e}"
-    assert escape(std.text.repeat("x", 9999)).len() < 300
-}

@@ -204,3 +204,374 @@ pub fn bump_last_accessed(db: sqlite.Db, hashes: [str], now: i64, stale_after: i
         }
     }?
 }
+
+/// One cached store path. Its row implies its Blob; a Blob without a row is an orphan the Orphan
+/// Sweep removes. The browse API answers it as JSON, field for field.
+@derive(std.Json, Eq, Show)
+pub struct Object {
+    pub store_path_hash: str
+    pub store_path: str
+    /// The store path after the hash, as browse searches it.
+    pub name: str
+    /// `sha256:<nix-base32>` of the uncompressed NAR.
+    pub nar_hash: str
+    pub nar_size: i64
+    /// Hash of the stored Blob. Only Objects stored by older Pushers have one: nix checks NarHash
+    /// after decompressing, so it adds nothing.
+    pub file_hash: Option<str>
+    pub file_size: i64
+    pub deriver: Option<str>
+    pub ca: Option<str>
+    /// Reference basenames (`<hash>-<name>`), sorted.
+    pub references: Vec<str>
+    /// `<key-name>:<base64>`, one per signing key.
+    pub sigs: Vec<str>
+    /// The OIDC subject that pushed it.
+    pub pushed_by: Option<str>
+}
+
+/// Writes the Object, its references and the usage counter in one transaction. Call it only once
+/// the Blob is durable.
+pub fn insert_object(db: sqlite.Db, obj: Object, now: i64) needs { sqlite.C } fails { sqlite.Error } {
+    let hash = obj.store_path_hash
+    db.immediate() {
+        // A re-push of an Object we already hold must not count its bytes twice.
+        let previous = db.int_of("SELECT file_size FROM objects WHERE store_path_hash = ?1", .Some(hash))? ?? 0
+        // An upsert, not INSERT OR REPLACE: REPLACE deletes the old row, which would cascade to the
+        // Object's pins, so a re-push would silently unpin it.
+        let st = db.prepare("INSERT INTO objects (store_path_hash, store_path, name, nar_hash, nar_size,
+                file_hash, file_size, deriver, ca, sigs, pushed_by, created_at, last_accessed_at, pushed_at)
+            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12,?12)
+            ON CONFLICT (store_path_hash) DO UPDATE SET
+                store_path = excluded.store_path, name = excluded.name, nar_hash = excluded.nar_hash,
+                nar_size = excluded.nar_size, file_hash = excluded.file_hash, file_size = excluded.file_size,
+                deriver = excluded.deriver, ca = excluded.ca, sigs = excluded.sigs, pushed_by = excluded.pushed_by,
+                created_at = excluded.created_at, last_accessed_at = excluded.last_accessed_at, pushed_at = excluded.pushed_at")?
+        defer st.close()
+        st.bind_text(1, hash)
+        st.bind_text(2, obj.store_path)
+        st.bind_text(3, obj.name)
+        st.bind_text(4, obj.nar_hash)
+        st.bind_int(5, obj.nar_size)
+        st.bind_text(6, obj.file_hash ?? "")
+        st.bind_int(7, obj.file_size)
+        st.bind_opt_text(8, obj.deriver)
+        st.bind_opt_text(9, obj.ca)
+        st.bind_text(10, std.json.encode(obj.sigs))
+        st.bind_opt_text(11, obj.pushed_by)
+        st.bind_int(12, now)
+        st.run()?
+        run_with(db, "DELETE FROM object_refs WHERE referrer = ?1", hash, .None)?
+        // Self-references are kept: the signature covers the full list, so a narinfo without them
+        // would not verify. [[EVICTABLE]] ignores self-edges instead.
+        let add = db.prepare("INSERT INTO object_refs (referrer, reference) VALUES (?1, ?2)")?
+        defer add.close()
+        for reference in obj.references {
+            add.bind_text(1, hash)
+            add.bind_text(2, reference)
+            add.run()?
+        }
+        debit(db, previous - obj.file_size)?
+    }?
+}
+
+/// Runs one statement with `hash` as `?1` and `value`, if any, as `?2`.
+priv fn run_with(db: sqlite.Db, sql: str, hash: str, value: Option<i64>) needs { sqlite.C } fails { sqlite.Error } {
+    let st = db.prepare(sql)?
+    defer st.close()
+    st.bind_text(1, hash)
+    if value is .Some(n) { st.bind_int(2, n) }
+    st.run()?
+}
+
+/// Takes `bytes` off the usage counter, never below zero.
+priv fn debit(db: sqlite.Db, bytes: i64) needs { sqlite.C } fails { sqlite.Error } {
+    let st = db.prepare("UPDATE stats SET total_bytes = MAX(0, total_bytes - ?1) WHERE id = 1")?
+    defer st.close()
+    st.bind_int(1, bytes)
+    st.run()?
+}
+
+/// The whole Object, or `.None` if the cache does not hold it.
+pub fn get_object(db: sqlite.Db, hash: str) -> Option<Object> needs { sqlite.C } fails { sqlite.Error } {
+    let st = db.prepare("SELECT store_path, name, nar_hash, nar_size, file_hash, file_size, deriver, ca, sigs, pushed_by
+        FROM objects WHERE store_path_hash = ?1")?
+    defer st.close()
+    st.bind_text(1, hash)
+    if !st.step()? { return .None }
+    let refs = db.prepare("SELECT reference FROM object_refs WHERE referrer = ?1 ORDER BY reference")?
+    defer refs.close()
+    refs.bind_text(1, hash)
+    let file_hash = st.text(4)
+    .Some(Object {
+        store_path_hash: hash.clone(), store_path: st.text(0), name: st.text(1), nar_hash: st.text(2), nar_size: st.int(3),
+        file_hash: if file_hash.is_empty() { .None } else { .Some(file_hash) }, file_size: st.int(5), deriver: st.opt_text(6), ca: st.opt_text(7),
+        references: refs.all({ row => row.text(0) })?,
+        sigs: std.json.decode<Vec<str>>(st.text(8)) catch { _ => fail sqlite.Error { code: 0, msg: "sigs of $hash are not JSON" } },
+        pushed_by: st.opt_text(9),
+    })
+}
+
+/// Whether the cache holds this Object, and by the row ⇒ Blob invariant its Blob.
+pub fn exists(db: sqlite.Db, hash: str) -> bool needs { sqlite.C } fails { sqlite.Error } {
+    db.int_of("SELECT 1 FROM objects WHERE store_path_hash = ?1", .Some(hash))? is .Some(_)
+}
+
+/// When the Object's current row was written, if it has one.
+pub fn created_at(db: sqlite.Db, hash: str) -> Option<i64> needs { sqlite.C } fails { sqlite.Error } {
+    db.int_of("SELECT created_at FROM objects WHERE store_path_hash = ?1", .Some(hash))?
+}
+
+/// Cache usage from the maintained counter, so a GC tick checks the quota without summing rows.
+pub fn total_bytes(db: sqlite.Db) -> i64 needs { sqlite.C } fails { sqlite.Error } {
+    db.int_of("SELECT total_bytes FROM stats WHERE id = 1", .None)? ?? 0
+}
+
+/// Derives the counter from the rows again, so drift is corrected rather than compounded.
+pub fn reconcile_total_bytes(db: sqlite.Db) -> i64 needs { sqlite.C } fails { sqlite.Error } {
+    db.exec("UPDATE stats SET total_bytes = (SELECT COALESCE(SUM(file_size), 0) FROM objects) WHERE id = 1")?
+    total_bytes(db)?
+}
+
+pub fn object_count(db: sqlite.Db) -> i64 needs { sqlite.C } fails { sqlite.Error } {
+    db.int_of("SELECT COUNT(*) FROM objects", .None)? ?? 0
+}
+
+/// Whether Object `o` may be evicted at `?1`: no other Object refers to it, no live pin holds it, and
+/// its Push Grace has passed. An Object referring to itself does not keep itself.
+///
+/// Only a pinned root needs its pin checked: while its row stays, its references keep every member
+/// of its closure referenced.
+priv const EVICTABLE: str = """
+NOT EXISTS (SELECT 1 FROM object_refs r WHERE r.reference_hash = o.store_path_hash AND r.referrer != o.store_path_hash)
+AND NOT EXISTS (SELECT 1 FROM pins p WHERE p.store_path_hash = o.store_path_hash AND (p.expires_at IS NULL OR p.expires_at > ?1))
+AND o.pushed_at < ?1 - 86400
+"""
+
+/// An Object GC may evict, and what that frees.
+@derive(Eq, Show)
+pub struct Candidate {
+    pub hash: str
+    pub file_size: i64
+}
+
+/// Up to `limit` Objects GC may evict, least recently accessed first. They are evictable together:
+/// removing one cannot make another referenced.
+pub fn evictable(db: sqlite.Db, limit: i64, now: i64) -> Vec<Candidate> needs { sqlite.C } fails { sqlite.Error } {
+    let st = db.prepare("SELECT o.store_path_hash, o.file_size FROM objects o WHERE $EVICTABLE
+        ORDER BY o.last_accessed_at ASC, o.store_path_hash ASC LIMIT ?2")?
+    defer st.close()
+    st.bind_int(1, now)
+    st.bind_int(2, limit)
+    st.all({ row => Candidate { hash: row.text(0), file_size: row.int(1) } })?
+}
+
+/// Deletes the row if the Object is still evictable at `now`, and answers its size. The candidate
+/// list is a snapshot: since then a Negotiation may have reported the Object present, or an upload
+/// may have added a referrer. `.None` means it stays.
+pub fn evict_object(db: sqlite.Db, hash: str, now: i64) -> Option<i64> needs { sqlite.C } fails { sqlite.Error } {
+    db.immediate() {
+        let st = db.prepare("SELECT o.file_size FROM objects o WHERE o.store_path_hash = ?2 AND $EVICTABLE")?
+        defer st.close()
+        st.bind_int(1, now)
+        st.bind_text(2, hash)
+        let size = if st.step()? { Option<i64>.Some(st.int(0)) } else { Option<i64>.None }
+        st.reset()
+        if size is .Some(n) { remove_row(db, hash, n)? }
+        size
+    }?
+}
+
+/// Deletes the row and answers its size, or `.None` if there was none. Delete the Blob only
+/// afterwards: a failure then leaves an orphan for the sweep rather than a row with no Blob.
+pub fn delete_object(db: sqlite.Db, hash: str) -> Option<i64> needs { sqlite.C } fails { sqlite.Error } {
+    db.immediate() {
+        let size = db.int_of("SELECT file_size FROM objects WHERE store_path_hash = ?1", .Some(hash))?
+        if size is .Some(n) { remove_row(db, hash, n)? }
+        size
+    }?
+}
+
+/// Deletes one row, its references and pins, and debits its size, inside the caller's transaction.
+priv fn remove_row(db: sqlite.Db, hash: str, size: i64) needs { sqlite.C } fails { sqlite.Error } {
+    run_with(db, "DELETE FROM objects WHERE store_path_hash = ?1", hash, .None)?
+    debit(db, size)?
+}
+
+/// Creates or replaces a pin. Pinning what the cache does not hold is an error.
+pub fn pin(db: sqlite.Db, name: str, hash: str, expires_at: Option<i64>, now: i64) needs { sqlite.C } fails { sqlite.Error } {
+    if !exists(db, hash)? { fail sqlite.Error { code: 0, msg: "$hash is not in the cache — nothing to pin" } }
+    let st = db.prepare("INSERT OR REPLACE INTO pins (name, store_path_hash, expires_at, created_at) VALUES (?1, ?2, ?3, ?4)")?
+    defer st.close()
+    st.bind_text(1, name)
+    st.bind_text(2, hash)
+    st.bind_opt_int(3, expires_at)
+    st.bind_int(4, now)
+    st.run()?
+}
+
+/// Removes a pin: `false` if none had that name.
+pub fn unpin(db: sqlite.Db, name: str) -> bool needs { sqlite.C } fails { sqlite.Error } {
+    run_with(db, "DELETE FROM pins WHERE name = ?1", name, .None)?
+    db.changes() > 0
+}
+
+pub fn update_sigs(db: sqlite.Db, hash: str, sigs: Vec<str>) needs { sqlite.C } fails { sqlite.Error } {
+    let st = db.prepare("UPDATE objects SET sigs = ?2 WHERE store_path_hash = ?1")?
+    defer st.close()
+    st.bind_text(1, hash)
+    st.bind_text(2, std.json.encode(sigs))
+    st.run()?
+}
+
+/// The columns of a row that listings act on.
+@derive(Eq, Show)
+pub struct Brief {
+    pub hash: str
+    pub name: str
+    /// When the row was written. A re-push rewrites it, so a repair can tell the row it listed from
+    /// a newer one.
+    pub created_at: i64
+    pub file_size: i64
+}
+
+priv const BRIEF: str = "SELECT store_path_hash, name, created_at, file_size FROM objects"
+
+priv fn read_brief(row: sqlite.Stmt) -> Brief needs { sqlite.C } {
+    Brief { hash: row.text(0), name: row.text(1), created_at: row.int(2), file_size: row.int(3) }
+}
+
+/// Rows per page of [[objects_after]].
+pub const ROW_PAGE: i64 = 1000
+
+/// The next page of rows after `after` (`""` for the first), in hash order: the order S3 lists the
+/// Blob keys in, so a sweep can merge the two.
+pub fn objects_after(db: sqlite.Db, after: str) -> Vec<Brief> needs { sqlite.C } fails { sqlite.Error } {
+    let st = db.prepare("$BRIEF WHERE store_path_hash > ?1 ORDER BY store_path_hash LIMIT ?2")?
+    defer st.close()
+    st.bind_text(1, after)
+    st.bind_int(2, ROW_PAGE)
+    st.all({ row => read_brief(row) })?
+}
+
+/// Every Object first pushed by exactly `subject`, at or after `since`, oldest first.
+pub fn pushed_by(db: sqlite.Db, subject: str, since: i64) -> Vec<Brief> needs { sqlite.C } fails { sqlite.Error } {
+    let st = db.prepare("$BRIEF WHERE pushed_by = ?1 AND created_at >= ?2 ORDER BY created_at, store_path_hash")?
+    defer st.close()
+    st.bind_text(1, subject)
+    st.bind_int(2, since)
+    st.all({ row => read_brief(row) })?
+}
+
+/// The Object read most recently, whose Blob is the least likely to be evicted under a probe.
+pub fn most_recently_accessed(db: sqlite.Db) -> Option<str> needs { sqlite.C } fails { sqlite.Error } {
+    let st = db.prepare("SELECT store_path_hash FROM objects ORDER BY last_accessed_at DESC LIMIT 1")?
+    defer st.close()
+    if st.step()? { .Some(st.text(0)) } else { .None }
+}
+
+/// How stale `pushed_at` must be before Negotiation rewrites it, so a closure pushed from several CI
+/// jobs costs one write per path.
+priv const PUSHED_AT_DEBOUNCE: i64 = 3600
+
+/// Negotiation: the `hashes` the cache does not hold. With `refresh_at`, those it does hold count as
+/// pushed then, because the client now relies on them instead of uploading them. Without, this only
+/// reads. The write lock is taken only when a refresh is due.
+pub fn missing(db: sqlite.Db, hashes: [str], refresh_at: Option<i64>) -> Vec<str> needs { sqlite.C } fails { sqlite.Error } {
+    let absent: Vec<str> = []
+    let stale: Vec<u64> = []
+    let st = db.prepare("SELECT pushed_at FROM objects WHERE store_path_hash = ?1")?
+    defer st.close()
+    for i in 0..hashes.len() {
+        st.bind_text(1, hashes[i])
+        if !st.step()? { absent.push(hashes[i].clone()) }
+        else if refresh_at is .Some(now) && st.int(0) < now - PUSHED_AT_DEBOUNCE { stale.push(i) }
+        st.reset()
+    }
+    if refresh_at is .Some(now) && !stale.is_empty() {
+        db.immediate() {
+            let touch = db.prepare("UPDATE objects SET pushed_at = ?2 WHERE store_path_hash = ?1")?
+            defer touch.close()
+            for i in stale {
+                touch.bind_text(1, hashes[i])
+                touch.bind_int(2, now)
+                touch.run()?
+            }
+        }?
+    }
+    absent
+}
+
+/// Rows deleted per transaction by [[delete_pruned]], so the Puller's writes interleave.
+priv const PRUNE_BATCH: u64 = 500
+
+/// Every Object last pushed before `before` that no surviving closure needs. The roots that stay are
+/// Objects pushed at or after the cutoff and live pins; what their references do not reach is
+/// returned. Only reads, so a dry run takes no write lock. The caller keeps the connection from here
+/// through [[delete_pruned]], so no Negotiation refreshes a doomed path in between.
+pub fn prunable(db: sqlite.Db, before: i64, now: i64) -> Vec<Brief> needs { sqlite.C } fails { sqlite.Error } {
+    if before > now - garret.PUSH_GRACE {
+        fail sqlite.Error { code: 0, msg: "the cutoff must be at least ${garret.PUSH_GRACE / 3600} hours ago, so a push in progress keeps its closure" }
+    }
+    let st = db.prepare("WITH RECURSIVE keep(hash) AS (
+            SELECT store_path_hash FROM objects WHERE pushed_at >= ?1
+            UNION
+            SELECT store_path_hash FROM pins WHERE expires_at IS NULL OR expires_at > ?2
+            UNION
+            SELECT r.reference_hash FROM object_refs r JOIN keep ON r.referrer = keep.hash
+        )
+        $BRIEF WHERE store_path_hash NOT IN (SELECT hash FROM keep) ORDER BY name, store_path_hash")?
+    defer st.close()
+    st.bind_int(1, before)
+    st.bind_int(2, now)
+    st.all({ row => read_brief(row) })?
+}
+
+/// Deletes the rows [[prunable]] marked, in short transactions, referrers before their references,
+/// so the cache is closed after each. The caller deletes the Blobs afterwards.
+pub fn delete_pruned(db: sqlite.Db, doomed: [Brief]) needs { sqlite.C } fails { sqlite.Error } {
+    let order = referrers_first(db, doomed)?
+    let from: u64 = 0
+    while from < order.len() {
+        let to = std.num.min(from + PRUNE_BATCH, order.len())
+        db.immediate() { for i in from..to { remove_row(db, doomed[order[i]].hash, doomed[order[i]].file_size)? } }?
+        from = to
+    }
+}
+
+/// Indexes into `doomed`, every referrer before the Objects it references. Edges leaving the set and
+/// self-edges do not count.
+priv fn referrers_first(db: sqlite.Db, doomed: [Brief]) -> Vec<u64> needs { sqlite.C } fails { sqlite.Error } {
+    let index: Map<str, u64> = Map.new()
+    let references: Vec<Vec<u64>> = []
+    let referrers: Vec<u64> = []
+    for i in 0..doomed.len() {
+        index.insert(doomed[i].hash.clone(), i)
+        references.push([])
+        referrers.push(0)
+    }
+    let st = db.prepare("SELECT reference_hash FROM object_refs WHERE referrer = ?1")?
+    defer st.close()
+    for i in 0..doomed.len() {
+        st.bind_text(1, doomed[i].hash)
+        while st.step()? {
+            if index.lookup(st.text(0)) is .Some(j) && j != i {
+                references[i].push(j)
+                referrers[j] += 1
+            }
+        }
+        st.reset()
+    }
+    let ready: Vec<u64> = []
+    for i in 0..doomed.len() { if referrers[i] == 0 { ready.push(i) } }
+    let order: Vec<u64> = []
+    while (try ready.pop()) is .Ok(i) {
+        order.push(i)
+        for j in references[i] {
+            referrers[j] -= 1
+            if referrers[j] == 0 { ready.push(j) }
+        }
+    }
+    if order.len() != doomed.len() { fail sqlite.Error { code: 0, msg: "reference cycle among objects to prune; nothing deleted" } }
+    order
+}

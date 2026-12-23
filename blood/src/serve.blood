@@ -18,6 +18,8 @@ priv const HEAD_TIMEOUT_NS: u64 = 30_000_000_000
 priv const DRAIN_NS: u64 = 10_000_000_000
 priv const SWEEP_NS: u64 = 1_000_000_000
 priv const READ_BYTES: u64 = 16_384
+/// Room for a large bearer token.
+priv const HEAD_LIMITS: http.ConnLimits = http.ConnLimits { max_head: 65_536, max_headers: 100 }
 /// Poll tokens past any connection slot.
 priv const PUBLIC: u64 = 0xffff_fff0
 priv const INTERNAL: u64 = 0xffff_fff1
@@ -30,7 +32,9 @@ pub struct Reply {
     /// The body of the reply being built; [[Reply.send]] empties it.
     pub body: std.bytes.Bytes = std.bytes.Bytes.new()
     date: http.DateCache = http.DateCache.new()
+    /// Leave the body out, as a HEAD request asks.
     head_only: bool = false
+    /// Tell the client this connection ends here.
     close: bool = false
 }
 
@@ -296,7 +300,7 @@ priv fn turn(
 priv fn answer(mut lp: Loop, slot: u64, rx: std.bytes.Bytes, mut used: u64, on_request: ([u8], http.RequestHead, bool, mut Reply) -> After from { on_request }) -> Fate needs { std.sys.Clock } {
     loop {
         let bytes = rx.view_range(used, rx.len())
-        match http.next_head(bytes, mut lp.conns[slot].scan, http.ConnLimits { max_head: 65536, max_headers: 100 }) {
+        match http.next_head(bytes, mut lp.conns[slot].scan, HEAD_LIMITS) {
             .More => return .Wait,
             .Refused { status, .. } => {
                 lp.reply.close = true
@@ -350,4 +354,197 @@ priv fn flush(mut lp: Loop, mut fds: Vec<Option<std.os.Fd>>, slot: u64) needs { 
     // The buffer goes back to the loop, so an idle connection holds none.
     std.mem.swap(mut lp.conns[slot].tx, mut lp.reply.tx)
     lp.reply.tx.clear()
+}
+
+/// How long a worker waits on a client that takes none of its reply, or that owes the rest of a
+/// small body.
+priv const STALL_NS: u64 = 30_000_000_000
+/// How long a closing connection keeps reading, so a client still sending its body sees the reply
+/// instead of a reset.
+priv const LINGER_NS: u64 = 2_000_000_000
+
+/// Why a request body could not be read to its end.
+@derive(Eq, Show)
+pub enum BodyError { Stalled, Broken { why: str } }
+
+priv enum Body { Sized { left: u64 }, Chunked { decoder: http.ChunkedDecoder } }
+
+/// One request on a worker thread, which may block on the client.
+pub struct Call {
+    fd: std.os.Fd
+    /// Bytes received past what was used: the head first, then body.
+    rx: std.bytes.Bytes
+    pub head: http.RequestHead
+    /// The request's own head bytes, which `head` points into.
+    head_bytes: std.bytes.Bytes
+    body: Body
+    wants_continue: bool
+    pub reply: Reply
+}
+
+/// The worker's readiness queue, idle between calls.
+pub struct Waiter {
+    poller: std.sys.Poller
+    events: Vec<std.sys.PollEvent> = []
+}
+
+/// Waits until `fd` is ready for `want`: `false` once `deadline` has passed.
+priv fn Waiter.ready(mut w: Waiter, fd: std.os.Fd, want: std.sys.InterestFlag, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Poll.register_fd(mut w.poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(want))?
+    let outcome = try http.poll.wait_until(mut w.poller, mut w.events, .Some(deadline))
+    std.sys.Poll.deregister_fd(mut w.poller, fd.borrow())?
+    outcome? is .Ready
+}
+
+/// The request's path, without its query.
+pub fn Call.path(c: Call) -> [u8] from { c } { http.path_bytes(c.head_bytes, c.head) }
+
+/// The value of the first header named `name`.
+pub fn Call.header(c: Call, name: str) -> Option<str> {
+    let span = http.header_in(c.head_bytes, c.head.headers, name) ?? return .None
+    let from = span.off.to_u64()
+    try std.bytes.to_str(c.head_bytes.view_range(from, from + span.len.to_u64()))
+}
+
+/// Whether the whole body has been read.
+pub fn Call.body_done(c: Call) -> bool {
+    match c.body { .Sized(left) => left == 0, .Chunked(decoder) => decoder.is_done() }
+}
+
+/// Appends the next bytes of the body to `out`, at most `max`, and answers how many: `0` once it has
+/// ended. Fails when the client sends nothing for `idle_ns`.
+pub fn Call.read_body(mut c: Call, mut waiter: Waiter, mut out: std.bytes.Bytes, max: u64, idle_ns: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { BodyError }
+{
+    let from = out.len()
+    loop {
+        if out.len() > from { return out.len() - from }
+        if c.body_done() { return 0 }
+        if c.rx.is_empty() {
+            if c.wants_continue {
+                c.wants_continue = false
+                std.sys.Net.send(c.fd, b"HTTP/1.1 100 Continue\r\n\r\n") catch { e => fail BodyError.Broken { why: "$e" } }
+            }
+            // A body of known length goes straight to its destination.
+            if c.body is .Sized(left) {
+                let got = c.receive(mut waiter, mut out, std.num.min(left, max), idle_ns)?
+                c.body = .Sized(left - got)
+                return got
+            }
+            let rx = std.mem.take(mut c.rx)
+            let got = try c.receive(mut waiter, mut rx, max, idle_ns)
+            c.rx = rx
+            let _ = got?
+        }
+        match c.body {
+            .Sized(left) => {
+                let n = std.num.min(std.num.min(left, max), c.rx.len())
+                out.push_bytes(c.rx.view_range(0, n))
+                c.rx.consume(n)
+                c.body = .Sized(left - n)
+            },
+            .Chunked(decoder) => {
+                let next = decoder
+                let taken = c.rx.view_range(0, std.num.min(c.rx.len(), max))
+                let used = next.feed(taken, mut out) catch { _ => fail BodyError.Broken { why: "malformed chunked encoding" } }
+                c.rx.consume(used)
+                c.body = .Chunked(next)
+            },
+        }
+    }
+}
+
+/// Receives at least one byte onto `into`.
+priv fn Call.receive(c: Call, mut waiter: Waiter, mut into: std.bytes.Bytes, max: u64, idle_ns: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { BodyError }
+{
+    loop {
+        match (try std.sys.Net.recv_upto(c.fd, mut into, max)) {
+            .Ok(n) => {
+                if n == 0 { fail BodyError.Broken { why: "the client closed the connection" } }
+                return n
+            },
+            .Err(e) => if !is_retry(e) { fail BodyError.Broken { why: "$e" } },
+        }
+        let ready = waiter.ready(c.fd, .Readable, std.sys.Clock.now() + idle_ns) catch { e => fail BodyError.Broken { why: "$e" } }
+        if !ready { fail BodyError.Stalled }
+    }
+}
+
+/// Reads a body of at most `max` bytes to its end. `.None` means it is longer.
+pub fn Call.read_all(mut c: Call, mut waiter: Waiter, max: u64) -> Option<std.bytes.Bytes> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { BodyError } {
+    if c.body is .Sized(left) && left > max { return .None }
+    let out = std.bytes.Bytes.new()
+    while c.read_body(mut waiter, mut out, READ_BYTES, STALL_NS)? > 0 {
+        if out.len() > max { return .None }
+    }
+    .Some(out)
+}
+
+/// Builds the whole reply from the body in `reply`. Bytes left unread, of this request's body or of
+/// a request sent without waiting for this reply, end the connection.
+pub fn Call.send(mut c: Call, status: u16, headers: str) needs { std.sys.Clock } {
+    if !c.body_done() || !c.rx.is_empty() { c.reply.close = true }
+    c.reply.send(status, headers)
+}
+
+priv fn Call.write(mut c: Call, mut waiter: Waiter) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let sent: u64 = 0
+    while sent < c.reply.tx.len() {
+        match (try std.sys.Net.send_from(c.fd, c.reply.tx, sent)) {
+            .Ok(n) => { sent += n },
+            .Err(e) => {
+                if !is_retry(e) { fail e }
+                if !waiter.ready(c.fd, .Writable, std.sys.Clock.now() + STALL_NS)? { fail std.sys.io(.TimedOut, "reply") }
+            },
+        }
+    }
+}
+
+/// Lets a client that is still sending read the reply before the connection goes away.
+priv fn Call.linger(c: Call, mut waiter: Waiter) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + LINGER_NS
+    let _ = try std.sys.Net.shutdown_write(c.fd)
+    let sink = std.bytes.Bytes.new()
+    loop {
+        sink.clear()
+        match (try std.sys.Net.recv_upto(c.fd, mut sink, 65_536)) {
+            .Ok(0) => return,
+            .Ok(_) => if std.sys.Clock.now() >= deadline { return },
+            .Err(e) => if !is_retry(e) || !(waiter.ready(c.fd, .Readable, deadline) ?? false) { return },
+        }
+    }
+}
+
+/// Answers handed-off requests until `jobs` closes. `answer` must leave a whole reply in the call.
+pub fn work(jobs: std.sync.Channel<Job>, answer: (mut Call, mut Waiter) -> () from { answer })
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
+    let waiter = Waiter { poller: std.sys.Poll.open()? }
+    defer { let _ = try std.sys.Poll.close(mut waiter.poller) }
+    while move (try jobs.recv()) is .Ok(job) {
+        let Job { fd, rx, tx, back, waker } = move job
+        let scan: u64 = 0
+        let keep = false
+        if http.next_head(rx, mut scan, HEAD_LIMITS) is .Whole { head, end } {
+            let call = Call {
+                fd,
+                head_bytes: std.bytes.Bytes.from_vec(std.slice.to_vec(rx.view_range(0, end))),
+                rx,
+                head,
+                body: if head.chunked { .Chunked(http.ChunkedDecoder.new()) } else { .Sized(head.content_length) },
+                wants_continue: head.expect_continue,
+                reply: Reply { tx, head_only: head.method is .Head, close: !head.keep_alive || head.minor == 0 },
+            }
+            call.rx.consume(end)
+            answer(mut call, mut waiter)
+            let wrote = try call.write(mut waiter)
+            keep = wrote is .Ok(_) && !call.reply.close
+            if wrote is .Ok(_) && !call.body_done() { call.linger(mut waiter) }
+            let Call { fd: used, .. } = move call
+            fd = move used
+        }
+        let returned = Job { fd, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), back, waker }
+        returned.finish(keep)
+    }
 }

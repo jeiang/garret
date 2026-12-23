@@ -20,3 +20,8 @@ test "store_basename takes only what nix would accept" {
     assert store_basename("/nix/store/$hash-${std.text.repeat("a", 211)}", "/nix/store") is .Some(_)
     assert store_basename("/nix/store/$hash-${std.text.repeat("a", 212)}", "/nix/store") is .None
 }
+
+test "text from a peer cannot forge log lines and is bounded" {
+    assert log_safe("a\nb\x1b[31m\u{202e}") == "a\\u{a}b\\u{1b}[31m\\u{202e}"
+    assert log_safe(std.text.repeat("x", 9999)).len() < 300
+}

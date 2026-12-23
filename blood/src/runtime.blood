@@ -30,6 +30,23 @@ pub fn log_level() -> std.log.Level needs { std.sys.Env } {
     }
 }
 
+/// Longest text from outside that one log line quotes.
+priv const LOG_SAFE_MAX: u64 = 256
+
+/// `text` with everything but plain ASCII escaped, and cut to a bound: it comes from a peer, and must
+/// not forge a log line.
+pub fn log_safe(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if out.len() >= LOG_SAFE_MAX {
+            out.push("...")
+            break
+        }
+        if c >= 0x20 && c < 0x7f { out.push_scalar(c) } else { out.push("\\u{${std.text.fmt_hex_u64(c.to_u64(), 1)}}") }
+    }
+    out
+}
+
 /// Ends the process at once, for a failure only the supervisor can do something about.
 pub fn die(msg: str) needs { Sys, std.Log } {
     std.Log.error(msg)
