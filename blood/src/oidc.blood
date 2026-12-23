@@ -1,0 +1,375 @@
+/// OIDC bearer tokens: RS256 checked against each configured issuer's published keys. Garret issues
+/// no tokens itself.
+namespace oidc
+
+/// Clock skew allowance.
+priv const LEEWAY_SECS: f64 = 60.0
+/// Floor between two JWKS fetches, successful or not, so neither unknown key ids nor a down issuer
+/// turn into a stream of fetches.
+priv const MIN_REFRESH_NS: u64 = 10_000_000_000
+/// Cached keys are fetched again once this old, so a key the issuer withdrew stops being trusted.
+priv const KEY_TTL_NS: u64 = 3_600_000_000_000
+priv const FETCH_NS: u64 = 10_000_000_000
+/// Requests that may wait for one fetch. A hung issuer must not hold every worker.
+priv const MAX_WAITING: u64 = 8
+priv const MAX_DOCUMENT: u64 = 1_048_576
+priv const MAX_REASON: u64 = 256
+
+/// Why a request was refused. The reasons are for the log, escaped and bounded, never for the caller.
+@derive(Eq, Show)
+pub enum Rejection {
+    /// No `Authorization: Bearer` header.
+    Missing,
+    /// The token failed verification. Some causes pass, so the client may renew it or retry.
+    Invalid { why: str },
+    /// A verified token that an issuer's policy refuses, and always will.
+    Refused { why: str },
+}
+
+priv struct Key {
+    kid: str
+    n: Vec<u8>
+    e: Vec<u8>
+}
+
+priv struct Keys {
+    known: Vec<Key> = []
+    /// When the set goes stale, and the earliest next fetch.
+    expires_ns: u64 = 0
+    next_fetch_ns: u64 = 0
+}
+
+priv struct Issuer {
+    cfg: config.Issuer
+    keys: Mutex<Keys>
+    /// Held across a fetch, so concurrent requests share one.
+    fetching: std.sync.Semaphore
+    waiting: Atomic<u64>
+}
+
+/// Checks tokens against a fixed set of trusted issuers.
+pub struct Verifier { priv issuers: Vec<Issuer> }
+
+pub fn Verifier.new(trusted: Vec<config.Issuer>) -> Verifier {
+    let issuers = Vec.new_linear<Issuer>()
+    for cfg in trusted { issuers.push_linear(Issuer { cfg: cfg.clone(), keys: Mutex.new(Keys {}), fetching: std.sync.Semaphore.new(1), waiting: Atomic.new(0) }) }
+    Verifier { issuers }
+}
+
+pub fn Verifier.close(move v: Verifier) {
+    let Verifier { issuers } = move v
+    Vec.drain_with(move issuers) { move issuer =>
+        let Issuer { keys, .. } = move issuer
+        let _ = Mutex.into_inner(move keys)
+    }
+}
+
+/// A refused token: the `outcome` it is counted under and the reason for the log.
+priv struct Refusal {
+    outcome: str
+    why: str
+}
+
+priv fn refuse(outcome: str, why: str) -> Refusal { Refusal { outcome: outcome.clone(), why: why.clone() } }
+
+/// Authenticates `authorization`, a request's whole `Authorization` value, and answers the caller as
+/// `<issuer>#<sub>`.
+pub fn Verifier.check(v: Verifier, authorization: Option<str>) -> str
+    needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.Log }
+    fails { Rejection }
+{
+    let header = authorization ?? ""
+    if !header.starts_with("Bearer ") { fail Rejection.Missing }
+    let parts = header[7..].clone().split(".")
+    // The label is the configured issuer, never the token's own claim, which anyone can set.
+    let label = "unknown"
+    let verdict = try {
+        let i = v.route(parts)?
+        label = v.issuers[i].cfg.issuer.clone()
+        v.verify(i, parts)?
+    }
+    let outcome = match verdict { .Ok(_) => "accepted", .Err(r) => r.outcome.clone() }
+    garret.Metrics.add_issuer("garret_auth_validations_total", label, "outcome", outcome)
+    match move verdict {
+        .Ok(subject) => subject,
+        .Err(r) => {
+            let why = escape(r.why)
+            if r.outcome == "unauthorized" { fail Rejection.Refused { why } } else { fail Rejection.Invalid { why } }
+        },
+    }
+}
+
+/// Which issuer to check the token against, from its unverified `iss`. That decides only the
+/// routing: the claims are read again once the signature holds.
+priv fn Verifier.route(v: Verifier, parts: Vec<str>) -> u64 fails { Refusal } {
+    if parts.len() != 3 { fail refuse("malformed", "malformed token") }
+    let payload = decode_part(parts[1])?
+    let iss = std.json.Cursor.new(payload).opt_str("iss") ?? .None
+    let .Some(name) = iss else { fail refuse("malformed", "token payload has no issuer") }
+    for i in 0..v.issuers.len_linear() {
+        if v.issuers[i].cfg.issuer == name { return i }
+    }
+    fail refuse("untrusted_issuer", "untrusted issuer")
+}
+
+priv fn decode_part(part: str) -> Vec<u8> fails { Refusal } {
+    std.enc.base64_decode_vec(part, .UrlNoPad) catch { _ => fail refuse("malformed", "token is not base64url") }
+}
+
+priv fn Verifier.verify(v: Verifier, i: u64, parts: Vec<str>) -> str
+    needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.Log }
+    fails { Refusal }
+{
+    let header = decode_part(parts[0])?
+    let head = std.json.Cursor.new(header)
+    let .Some(kid) = head.opt_str("kid") ?? .None else { fail refuse("malformed", "token has no kid") }
+    let key = match v.key(i, kid) {
+        .Some(key) => key,
+        .None => {
+            // An unknown key id means the issuer rotated its keys.
+            refresh(v.issuers[i])?
+            v.key(i, kid) ?? fail refuse("unknown_key", "no signing key for kid $kid")
+        },
+    }
+    if (head.opt_str("alg") ?? .None) != .Some("RS256") { fail refuse("invalid", "token is not signed with RS256") }
+    let signed = std.crypto.sha256("${parts[0]}.${parts[1]}")
+    let sig = decode_part(parts[2])?
+    tls.rsa_pkcs1_verify(key.n, key.e, .Sha256, signed, sig) catch { _ => fail refuse("invalid", "token signature does not verify") }
+    let payload = decode_part(parts[1])?
+    let claims = read_claims(payload) catch { _ => fail refuse("invalid", "a token claim has the wrong type") }
+    let cfg = v.issuers[i].cfg.clone()
+    check_claims(cfg, claims, garret.unix_now().to_f64())?
+    if authorize(cfg, claims) is .Some((gate, why)) {
+        garret.Metrics.add_issuer("garret_auth_unauthorized_total", cfg.issuer, "claim", gate)
+        fail refuse("unauthorized", why)
+    }
+    "${cfg.issuer}#${claims.sub}"
+}
+
+priv fn Verifier.key(v: Verifier, i: u64, kid: str) -> Option<Key> {
+    v.issuers[i].keys.with { mut keys => find_key(keys.known, kid) }
+}
+
+priv fn find_key(known: Vec<Key>, kid: str) -> Option<Key> {
+    for key in known {
+        if key.kid == kid { return .Some(key.clone()) }
+    }
+    .None
+}
+
+/// Fetches the issuer's keys, or waits for the fetch already running. Does nothing while the floor
+/// since the last attempt holds.
+priv fn refresh(issuer: Issuer)
+    needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.Log }
+    fails { Refusal }
+{
+    if issuer.waiting.fetch_add(1, .AcqRel) >= MAX_WAITING {
+        let _ = issuer.waiting.fetch_sub(1, .AcqRel)
+        fail refuse("jwks_unavailable", "too many requests are waiting for the issuer's keys")
+    }
+    defer { let _ = issuer.waiting.fetch_sub(1, .AcqRel) }
+    issuer.fetching.acquire(1)
+    defer issuer.fetching.release(1)
+    if fetch_if_due(issuer) is .Some(why) { fail refuse("jwks_unavailable", why) }
+}
+
+/// Fetches every key set that went stale while in use. Workers call this after answering, so a slow
+/// issuer delays nobody: until the new set lands, the old one keeps verifying.
+pub fn Verifier.maintain(v: Verifier)
+    needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.Log }
+{
+    for i in 0..v.issuers.len_linear() { refresh_stale(v.issuers[i]) }
+}
+
+priv fn refresh_stale(issuer: Issuer)
+    needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.Log }
+{
+    let now = std.sys.Clock.now()
+    let stale = issuer.keys.with { mut keys => !keys.known.is_empty() && now >= keys.expires_ns && now >= keys.next_fetch_ns }
+    if stale && issuer.fetching.try_acquire_one() {
+        let _ = fetch_if_due(issuer)
+        issuer.fetching.release(1)
+    }
+}
+
+/// The failure, if a fetch was due and failed.
+priv fn fetch_if_due(issuer: Issuer) -> Option<str>
+    needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.Log }
+{
+    let started = std.sys.Clock.now()
+    if issuer.keys.with({ mut keys => started < keys.next_fetch_ns }) { return .None }
+    let name = issuer.cfg.issuer.clone()
+    garret.Metrics.add_issuer("garret_jwks_refreshes_total", name, "", "")
+    let fetched = try fetch_keys(issuer.cfg, started + FETCH_NS)
+    let now = std.sys.Clock.now()
+    match move fetched {
+        .Ok(known) => {
+            issuer.keys.with { mut keys => keys = Keys { known: known.clone(), expires_ns: now + KEY_TTL_NS, next_fetch_ns: now + MIN_REFRESH_NS } }
+            .None
+        },
+        .Err(e) => {
+            garret.Metrics.add_issuer("garret_jwks_refresh_failures_total", name, "", "")
+            std.Log.warn("JWKS refresh for $name failed: ${e.msg}")
+            issuer.keys.with { mut keys => keys.next_fetch_ns = now + MIN_REFRESH_NS }
+            .Some(e.msg)
+        },
+    }
+}
+
+priv fn fetch_keys(cfg: config.Issuer, deadline: u64) -> Vec<Key>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs }
+    fails { config.Error }
+{
+    let url = match cfg.jwks_url {
+        .Some(url) => url.clone(),
+        .None => discover(cfg.issuer, deadline)?,
+    }
+    let body: std.bytes.Bytes = if config.is_remote_url(url) {
+        config.check_remote_url(url)?
+        fetch(url, deadline)?
+    } else if cfg.jwks_url is .Some(_) {
+        // Only the configured location may be a file: a discovery document never points at one.
+        std.bytes.Bytes.from_vec(std.sys.Fs.read(url) catch { e => fail config.Error { msg: "reading JWKS file $url: $e" } })
+    } else {
+        fail config.Error { msg: "discovery returned a jwks_uri that is not a URL" }
+    }
+    parse_keys(body) catch { _ => fail config.Error { msg: "malformed JWKS from $url" } }
+}
+
+priv fn discover(issuer: str, deadline: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } fails { config.Error }
+{
+    let base = if issuer.ends_with("/") { issuer[..issuer.len() - 1].clone() } else { issuer.clone() }
+    let document = fetch("$base/.well-known/openid-configuration", deadline)?
+    let uri = std.json.Cursor.new(document).opt_str("jwks_uri") ?? .None
+    uri ?? fail config.Error { msg: "the discovery document of $issuer has no jwks_uri" }
+}
+
+priv fn fetch(url: str, deadline: u64) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } fails { config.Error }
+{
+    let reply = client.get(url, "Accept: application/json\r\n", MAX_DOCUMENT, deadline) catch { e => fail config.Error { msg: "fetching $url: ${e.msg}" } }
+    if !reply.is_ok() { fail config.Error { msg: "fetching $url: status ${reply.status}" } }
+    reply.body
+}
+
+/// The usable RSA keys of a JWKS; a key of another kind, or without an id, is skipped.
+priv fn parse_keys(document: [u8]) -> Vec<Key> fails { std.json.Bad } {
+    let out: Vec<Key> = []
+    let list = std.json.Cursor.new(document).field("keys")?
+    while list.next_elem()? is .Some(item) {
+        let .Some(kid) = item.opt_str("kid")? else { continue }
+        if item.opt_str("kty")? != .Some("RSA") { continue }
+        let n = std.enc.base64_decode_vec(item.opt_str("n")? ?? "", .UrlNoPad) ?? []
+        let e = std.enc.base64_decode_vec(item.opt_str("e")? ?? "", .UrlNoPad) ?? []
+        if tls.rsa_key_ok(n, e) { out.push(Key { kid, n, e }) }
+    }
+    out
+}
+
+/// The claims Garret reads. The optional ones are GitHub Actions' own.
+priv struct Claims {
+    iss: str
+    sub: str
+    aud: Vec<str>
+    exp: Option<f64>
+    nbf: Option<f64>
+    groups: Vec<str>
+    ref_protected: Option<str>
+    owner_id: Option<str>
+    git_ref: Option<str>
+    repository_id: Option<str>
+    event_name: Option<str>
+    job_workflow_ref: Option<str>
+    repository: Option<str>
+}
+
+priv fn read_claims(payload: [u8]) -> Claims fails { std.json.Bad } {
+    let c = std.json.Cursor.new(payload)
+    Claims {
+        iss: c.field("iss")?.as_str()?,
+        sub: c.field("sub")?.as_str()?,
+        aud: texts(c, "aud")?,
+        exp: c.opt_f64("exp")?,
+        nbf: c.opt_f64("nbf")?,
+        groups: texts(c, "groups")?,
+        ref_protected: c.opt_str("ref_protected")?,
+        owner_id: c.opt_str("repository_owner_id")?,
+        git_ref: c.opt_str("ref")?,
+        repository_id: c.opt_str("repository_id")?,
+        event_name: c.opt_str("event_name")?,
+        job_workflow_ref: c.opt_str("job_workflow_ref")?,
+        repository: c.opt_str("repository")?,
+    }
+}
+
+/// A claim that is one string or a list of them; absent is empty.
+priv fn texts(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    let .Some(value) = c.opt_field(key)? else { return [] }
+    if value.kind()? is .Str { return [value.as_str()?] }
+    let out: Vec<str> = []
+    while value.next_elem()? is .Some(item) { out.push(item.as_str()?) }
+    out
+}
+
+/// The registered claims, each of which must be there except `nbf`.
+priv fn check_claims(cfg: config.Issuer, c: Claims, now: f64) fails { Refusal } {
+    let .Some(exp) = c.exp else { fail refuse("invalid", "token has no exp") }
+    if exp < now - LEEWAY_SECS { fail refuse("invalid", "token has expired") }
+    if c.nbf is .Some(nbf) && nbf > now + LEEWAY_SECS { fail refuse("invalid", "token is not valid yet") }
+    if c.iss != cfg.issuer { fail refuse("invalid", "token is from another issuer") }
+    if !c.aud.any({ aud => aud == cfg.audience || cfg.extra_audiences.contains(aud) }) { fail refuse("invalid", "token is for another audience") }
+}
+
+/// The policy gate `claims` fails, with the reason, if any. Authorization lives at the issuer where
+/// it can: the audience alone grants, unless the config narrows it.
+priv fn authorize(cfg: config.Issuer, c: Claims) -> Option<(str, str)> {
+    if cfg.github_owner_id is .Some(owner) && c.owner_id != .Some(owner.clone()) { return .Some(("owner", "repository owner ${c.owner_id ?? "(none)"} is not authorized")) }
+    if !allows(cfg.ref_patterns, c.git_ref) { return .Some(("ref", "ref ${c.git_ref ?? "(none)"} is not authorized")) }
+    if cfg.ref_protected is .Some(want) && c.ref_protected != .Some(if want { "true" } else { "false" }) {
+        return .Some(("ref_protected", "ref protection status ${c.ref_protected ?? "(none)"} is not authorized"))
+    }
+    if !allows_exactly(cfg.repository_ids, c.repository_id) { return .Some(("repository_id", "repository_id ${c.repository_id ?? "(none)"} is not authorized")) }
+    if !allows_exactly(cfg.event_names, c.event_name) { return .Some(("event_name", "event_name ${c.event_name ?? "(none)"} is not authorized")) }
+    if !allows(cfg.job_workflow_refs, c.job_workflow_ref) { return .Some(("job_workflow_ref", "job_workflow_ref ${c.job_workflow_ref ?? "(none)"} is not authorized")) }
+    // A reusable workflow called from another repository carries the callee's job_workflow_ref but
+    // the caller's repository, so the ref alone does not prove whose run this is.
+    if !cfg.job_workflow_refs.is_empty() {
+        let .Some(repository) = c.repository else { return .Some(("job_workflow_ref", "token has no repository")) }
+        if !(c.job_workflow_ref ?? "").starts_with("$repository/") { return .Some(("job_workflow_ref", "job_workflow_ref is not from the token's repository")) }
+    }
+    if !cfg.allowed_groups.is_empty() && !c.groups.any({ g => cfg.allowed_groups.contains(g) }) { return .Some(("group", "subject is not in an allowed group")) }
+    .None
+}
+
+/// An empty allowlist is off; a configured one refuses an absent claim.
+priv fn allows(patterns: Vec<str>, claim: Option<str>) -> bool {
+    if patterns.is_empty() { return true }
+    let .Some(value) = claim else { return false }
+    patterns.any { p => ref_matches(p, value) }
+}
+
+priv fn allows_exactly(allowed: Vec<str>, claim: Option<str>) -> bool {
+    if allowed.is_empty() { return true }
+    let .Some(value) = claim else { return false }
+    allowed.contains(value)
+}
+
+/// Trailing-`*` globs only: enough for `refs/heads/main` and `refs/tags/*`.
+priv fn ref_matches(pattern: str, value: str) -> bool {
+    if pattern.ends_with("*") { value.starts_with(pattern[..pattern.len() - 1]) } else { pattern == value }
+}
+
+/// `why` with everything but plain ASCII escaped, and cut to a bound: it can carry token text an
+/// attacker wrote, which must not forge a log line.
+priv fn escape(why: str) -> str {
+    let out = ""
+    for c in why.chars() {
+        if out.len() >= MAX_REASON {
+            out.push("...")
+            break
+        }
+        if c >= 0x20 && c < 0x7f { out.push_scalar(c) } else { out.push("\\u{${std.text.fmt_hex_u64(c.to_u64(), 1)}}") }
+    }
+    out
+}

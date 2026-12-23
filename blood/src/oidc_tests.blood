@@ -1,0 +1,172 @@
+namespace oidc
+
+// A throwaway RSA public key as base64url, and a token PyJWT signed with it at NOW.
+priv const N: str = "v0hRhVOzAJ8DYW_pH6XpGZAQ9fJpnSQ72jPVnZy1bvpK1ZME1LpQ9pL6O09ivj2cdJAnovnIOZL7lqcLbv0utMX-MxU1fCL-P0InAlxWxRiq7G5r2sxBw0ToOI6YlsdH_HPaxsuW50nTXsQU5S2kABf0qcUVDogjXeEPGTjBdljaywqBIrG_7_gTQ5Z41hw2DQo9OvchWR7afaaxU7bZuIOSG6RNkPFmI8HSoLmY9wK9KXsjQfp5yqwjnvR3z5t3QvZERsPNrxK36xyUXP7TFJWkEr-QJy9BIgIHqhLy2Q9Bn1fhJqWVddmdFsRuqmkT9SFf0cN8NgutJCfyATyg5Q"
+priv const PYJWT: str = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImsxIiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL2Rldi5nYXJyZXQudGVzdCIsImF1ZCI6ImdhcnJldCIsInN1YiI6ImRldi11c2VyIiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDM2MDB9.eFzgTg7gffKh7Hu-h9jFA1fYxyMg17dLybhssLqla5IlDuX7MN9xxu0DHMTmuUW-Aw4Gj_KbHahYlXM70K4u8P8EEzEP3VNCZImsY7OG1f-bAszMQ4u536yvD-4m_zbRYHiOmHk1I2z-Fbl4Njym447elMF9YmPJAdBMbltVSPv2IOOeEKhNusi6mOQLzp92MCJsP2Y3lsxlMPk5a7RtMtJXefY9B8kG80yU8BLSwvENW5jJP-5_bSBwzWyOhb6rjybQrofDD3JVt_ODHyTwy05yhQpd6tGf5lGoTnjPqqTkjPXeW_PZaA-Z0iIR8N5ASnqoS6YKyOHPkaXmBlYTKA"
+priv const NOW: i64 = 1_800_000_000
+
+priv const CLAIMS: str = r#"{"iss":"https://dev.garret.test","aud":"garret","sub":"dev-user","exp":1800003600}"#
+priv const HEADER: str = r#"{"alg":"RS256","kid":"k1"}"#
+
+priv fn b64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+/// The PyJWT token with its header or claims replaced, keeping the signature.
+priv fn forged(header: str, claims: str) -> str { "${b64(header)}.${b64(claims)}.${PYJWT.split(".")[2]}" }
+
+priv layer FixedClock: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn sleep(_d: std.time.Duration) {}
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: NOW * 1_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+}
+
+/// Serves the test key as every file and counts the reads.
+priv layer JwksFile(move reads: std.sync.Shared<Atomic<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn read(_path: str) -> Vec<u8> {
+        reads.with { n => let _ = n.fetch_add(1, .Relaxed) }
+        std.bytes.of_str("{\"keys\":[{\"kty\":\"EC\",\"kid\":\"ec\"},{\"kty\":\"RSA\",\"kid\":\"k1\",\"e\":\"AQAB\",\"n\":\"$N\"}]}")
+    }
+    ..
+}
+
+priv fn issuer() -> config.Issuer {
+    config.Issuer {
+        issuer: "https://dev.garret.test", audience: "garret", extra_audiences: [], client_id: .None, jwks_url: .Some("/jwks.json"),
+        github_owner_id: .None, ref_patterns: [], ref_protected: .None, repository_ids: [], event_names: [], job_workflow_refs: [], allowed_groups: [],
+    }
+}
+
+/// The verdict on `token` from a verifier that trusts `cfg`.
+priv fn verdict(cfg: config.Issuer, token: str) -> Result<str, Rejection> needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
+    provide { FixedClock, JwksFile(std.sync.Shared.new_atomic<u64>(0)), garret.Metrics.Null, std.Log.Null } {
+        let v = Verifier.new([cfg.clone()])
+        let out = try v.check(.Some("Bearer $token"))
+        v.close()
+        out
+    }
+}
+
+/// Asserts that `token` is refused as invalid, for a reason that mentions `why`.
+priv fn assert_invalid(token: str, why: str) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
+    match verdict(issuer(), token) {
+        .Err(.Invalid { why: said }) => { assert said.contains(why) },
+        .Err(.Refused { why: said }) => { assert said == why },
+        .Err(.Missing) => { assert "missing" == why },
+        .Ok(subject) => { assert subject == why },
+    }
+}
+
+test "a good token names its caller" {
+    provide { std.sys.Host } { assert verdict(issuer(), PYJWT) == .Ok("https://dev.garret.test#dev-user") }
+}
+
+test "a signature must be the issuer's own, over these bytes, with RS256" {
+    provide { std.sys.Host } {
+        assert_invalid(forged(HEADER, CLAIMS), "does not verify")
+        assert_invalid(forged(HEADER, CLAIMS.replace("dev-user", "admin")), "does not verify")
+        assert_invalid(PYJWT[..PYJWT.rfind(".")? + 1], "does not verify")
+        assert_invalid(forged(HEADER.replace("RS256", "none"), CLAIMS), "RS256")
+        assert_invalid(forged(HEADER.replace("RS256", "HS256"), CLAIMS), "RS256")
+        assert_invalid(forged(HEADER.replace("k1", "k9"), CLAIMS), "no signing key")
+        assert_invalid(forged(HEADER.replace("kid", "key"), CLAIMS), "no kid")
+        assert_invalid(forged(HEADER, CLAIMS.replace("dev.garret.test", "evil.test")), "untrusted issuer")
+        assert_invalid("not-a-jwt", "malformed")
+    }
+}
+
+/// Why a verified token with these claims is refused at NOW, or `""`.
+priv fn claim_fault(cfg: config.Issuer, from: str, to: str) -> str {
+    let claims = read_claims(CLAIMS.replace(from, to)) catch { _ => return "wrong type" }
+    match (try check_claims(cfg, claims, NOW.to_f64())) { .Ok(_) => "", .Err(r) => r.why.clone() }
+}
+
+test "registered claims are required and checked" {
+    let cfg = issuer()
+    assert claim_fault(cfg, "", "") == ""
+    assert claim_fault(cfg, "\"garret\"", "[\"other\",\"garret\"]") == ""
+    assert claim_fault(cfg, "1800003600", "1799999940") == ""
+    assert claim_fault(cfg, "1800003600", "1799999939") == "token has expired"
+    assert claim_fault(cfg, "\"exp\"", "\"nbf\":1800000060,\"exp\"") == ""
+    assert claim_fault(cfg, "\"exp\"", "\"nbf\":1800000061,\"exp\"") == "token is not valid yet"
+    assert claim_fault(cfg, "\"exp\"", "\"expiry\"") == "token has no exp"
+    assert claim_fault(cfg, "\"garret\"", "\"somebody-else\"") == "token is for another audience"
+    assert claim_fault(cfg, "\"aud\"", "\"audience\"") == "token is for another audience"
+    assert claim_fault(cfg, "dev.garret.test", "evil.test") == "token is from another issuer"
+    assert claim_fault(cfg, "\"sub\"", "\"subject\"") == "wrong type"
+    assert claim_fault(cfg, "\"dev-user\"", "7") == "wrong type"
+    cfg.extra_audiences = ["somebody-else"]
+    assert claim_fault(cfg, "\"garret\"", "\"somebody-else\"") == ""
+}
+
+test "only a policy refusal is final" {
+    provide { std.sys.Host } {
+        let cfg = issuer()
+        cfg.allowed_groups = ["admins"]
+        assert verdict(cfg, PYJWT) is .Err(.Refused { .. })
+    }
+}
+
+test "concurrent unknown keys cost one fetch" {
+    let reads = std.sync.Shared.new_atomic<u64>(0)
+    let accepted = Atomic.new<u64>(0)
+    let token = forged(HEADER.replace("k1", "k9"), CLAIMS)
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { JwksFile(reads.share()), garret.Metrics.Null, std.Log.Null } {
+            let v = Verifier.new([issuer()])
+            std.tasks.parallel_for(4) { _ =>
+                for _ in 0..50 { if (try v.check(.Some("Bearer $token"))) is .Ok(_) { let _ = accepted.fetch_add(1, .Relaxed) } }
+            }
+            v.close()
+        }
+    }
+    assert accepted.load(.Relaxed) == 0 && reads.with({ n => n.load(.Relaxed) }) == 1
+    reads.release_atomic()
+}
+
+priv fn github() -> Claims {
+    Claims {
+        iss: "i", sub: "s", aud: [], exp: .None, nbf: .None, groups: ["dev"], ref_protected: .Some("true"), owner_id: .Some("1"), git_ref: .Some("refs/heads/main"),
+        repository_id: .Some("42"), event_name: .Some("push"), job_workflow_ref: .Some("o/r/.github/workflows/ci.yml@refs/heads/main"), repository: .Some("o/r"),
+    }
+}
+
+/// The gate a GitHub token fails under `cfg`, or `""`.
+priv fn gate(cfg: config.Issuer, claims: Claims) -> str {
+    match authorize(cfg, claims) { .Some((name, _)) => name.clone(), .None => "" }
+}
+
+test "each policy gate refuses a mismatch and an absent claim" {
+    let cfg = issuer()
+    assert gate(cfg, github()) == ""
+    cfg.github_owner_id = .Some("1")
+    cfg.ref_patterns = ["refs/heads/main", "refs/tags/*"]
+    cfg.ref_protected = .Some(true)
+    cfg.repository_ids = ["42"]
+    cfg.event_names = ["push"]
+    cfg.job_workflow_refs = ["o/r/.github/workflows/ci.yml@*"]
+    cfg.allowed_groups = ["dev"]
+    assert gate(cfg, github()) == ""
+    assert gate(cfg, Claims { git_ref: .Some("refs/tags/v1"), ..github() }) == ""
+    assert gate(cfg, Claims { owner_id: .Some("2"), ..github() }) == "owner"
+    assert gate(cfg, Claims { owner_id: .None, ..github() }) == "owner"
+    assert gate(cfg, Claims { git_ref: .Some("refs/heads/main2"), ..github() }) == "ref"
+    assert gate(cfg, Claims { git_ref: .None, ..github() }) == "ref"
+    assert gate(cfg, Claims { ref_protected: .Some("false"), ..github() }) == "ref_protected"
+    assert gate(cfg, Claims { repository_id: .Some("4"), ..github() }) == "repository_id"
+    assert gate(cfg, Claims { event_name: .Some("pull_request_target"), ..github() }) == "event_name"
+    assert gate(cfg, Claims { job_workflow_ref: .None, ..github() }) == "job_workflow_ref"
+    assert gate(cfg, Claims { groups: [], ..github() }) == "group"
+}
+
+test "a reusable workflow called from another repository is refused" {
+    let cfg = issuer()
+    cfg.job_workflow_refs = ["o/r/.github/workflows/ci.yml@*"]
+    assert gate(cfg, Claims { repository: .Some("evil/fork"), ..github() }) == "job_workflow_ref"
+    assert gate(cfg, Claims { repository: .None, ..github() }) == "job_workflow_ref"
+    assert gate(cfg, Claims { repository: .Some("o/r2"), ..github() }) == "job_workflow_ref"
+}
+
+test "logged reasons cannot forge lines and are bounded" {
+    assert escape("a\nb\x1b[31m\u{202e}") == "a\\u{a}b\\u{1b}[31m\\u{202e}"
+    assert escape(std.text.repeat("x", 9999)).len() < 300
+}

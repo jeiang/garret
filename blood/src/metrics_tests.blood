@@ -7,6 +7,9 @@ test "renders what was counted, and nothing else" {
         Metrics.observe(.QueryObject, 200_000)
         Metrics.observe(.QueryObject, 2_000_000_000_000)
         Metrics.request(.Narinfo, .Get, 200, 50_000)
+        Metrics.add_issuer("garret_jwks_refreshes_total", "https://b", "", "")
+        Metrics.add_issuer("garret_auth_validations_total", "https://b", "outcome", "invalid")
+        Metrics.add_issuer("garret_auth_validations_total", "https://b", "outcome", "invalid")
         let out = std.bytes.Bytes.new()
         Metrics.render(mut out)
         let text = out.to_str()?
@@ -17,6 +20,8 @@ test "renders what was counted, and nothing else" {
         assert text.contains("garret_db_query_duration_seconds_bucket{query=\"get_object\",le=\"+Inf\"} 2\n")
         assert text.contains("garret_db_query_duration_seconds_sum{query=\"get_object\"} 2000.0002\n")
         assert text.contains("garret_http_requests_total{route=\"/{file}\",method=\"GET\",status=\"2xx\"} 1\n")
+        assert text.contains("# TYPE garret_auth_validations_total counter\ngarret_auth_validations_total{issuer=\"https://b\",outcome=\"invalid\"} 2\n")
+        assert text.contains("garret_jwks_refreshes_total{issuer=\"https://b\"} 1\n")
         assert !text.contains("garret_degraded_total") && !text.contains("process_start_time_seconds") && !text.contains("HEAD")
     }
 }

@@ -1,0 +1,271 @@
+/// A blocking HTTP/1.1 client for the two peers Garret calls, S3 and OIDC issuers. Every call has a
+/// deadline, in monotonic nanoseconds, and runs on a thread that may wait.
+namespace client
+
+/// Where a call failed, as `garret_s3_errors_total` labels it.
+@derive(Copy, Eq, Show)
+pub enum Kind { Timeout, Dispatch, Response }
+
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Kind
+    pub msg: str
+}
+
+/// A whole reply. `headers` holds its header lines as sent.
+pub struct Reply {
+    pub status: u16
+    pub headers: str
+    pub body: std.bytes.Bytes
+    /// Whether the connection can carry another request.
+    priv keep: bool
+}
+
+pub fn Reply.is_ok(r: Reply) -> bool { r.status >= 200 && r.status < 300 }
+
+pub fn Reply.header(r: Reply, name: str) -> Option<str> { header_of(r.headers, name) }
+
+priv fn header_of(headers: str, name: str) -> Option<str> {
+    let span = http.header_in(headers, std.bytes.Span { off: 0, len: headers.len().to_u32() }, name) ?? return .None
+    .Some(headers[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()].clone())
+}
+
+/// One server, and connections to it kept open between calls.
+pub struct Pool {
+    priv url: http.Url
+    /// The machine's certificate roots; only an https server has them.
+    priv roots: tls.TrustStore
+    priv idle: Mutex<Vec<Idle>>
+}
+
+priv struct Idle {
+    socket: http.Socket
+    since: u64
+}
+
+/// How long an idle connection is trusted to still be open at the other end.
+priv const IDLE_NS: u64 = 20_000_000_000
+priv const IDLE_MAX: u64 = 64
+priv const CONNECT_NS: u64 = 5_000_000_000
+priv const READ_BYTES: u64 = 65_536
+
+pub fn Pool.new(url: http.Url) -> Pool needs { std.sys.TlsRoots } fails { Error } {
+    let roots = if url.scheme is .Https {
+        tls.TrustStore.system() catch { e => fail Error { kind: .Dispatch, msg: "loading certificate roots: $e" } }
+    } else { tls.TrustStore.new() }
+    Pool { url: http.Url { scheme: url.scheme, host: url.host.clone(), port: url.port, target: "/" }, roots, idle: Mutex.new(Vec.new_linear()) }
+}
+
+pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Pool { idle, .. } = move p
+    Vec.drain_with(Mutex.into_inner(move idle)) { move conn => conn.socket.close_before(0) }
+}
+
+priv fn Error.of_io(kind: Kind, doing: str, e: std.sys.IoError) -> Error {
+    Error { kind: if e.kind is .TimedOut { .Timeout } else { kind }, msg: "$doing: $e" }
+}
+
+/// Opens a connection, trying each address of the host in turn.
+priv fn Pool.dial(p: Pool, deadline: u64) -> http.Socket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
+{
+    let host = p.url.host.replace("[", "").replace("]", "")
+    let addrs: Vec<str> = if (try std.sys.SocketAddr.parse_ip(host, p.url.port)) is .Ok(_) { [host.clone()] } else {
+        std.sys.Dns.resolve(host) catch { e => fail Error { kind: .Dispatch, msg: "resolving $host: $e" } }
+    }
+    let last = Error { kind: .Dispatch, msg: "$host has no address" }
+    for addr in addrs {
+        let at = std.sys.SocketAddr.parse_ip(addr, p.url.port) ?? continue
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let left = std.num.min(deadline - now, CONNECT_NS)
+        let timeout = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
+        match move (try std.sys.Net.connect(at, .Some(timeout))) {
+            .Ok(fd) => return p.secure(move fd, deadline)?,
+            .Err(e) => { last = Error.of_io(.Dispatch, "connecting to $addr:${p.url.port}", e) },
+        }
+    }
+    fail last
+}
+
+priv fn Pool.secure(p: Pool, move fd: std.os.Fd, deadline: u64) -> http.Socket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    if p.url.scheme is .Http {
+        return http.Socket.from_fd(move fd) catch { e => fail Error.of_io(.Dispatch, "opening a socket", e) }
+    }
+    let prepared = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Random.bytes(32)?
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail Error { kind: .Dispatch, msg: "preparing a TLS connection failed" }
+        },
+    }
+    let name = tls.ServerName.parse(p.url.host) catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail Error { kind: .Dispatch, msg: "${p.url.host} is not a TLS server name" }
+        },
+    }
+    let cfg = tls.ClientConfig { server_name: name, roots: p.roots.clone(), alpn: ["http/1.1"] }
+    let hs = tls.io.Handshake.client_manual(cfg, move fd, tls.array32(prepared), std.sys.Clock.wall())
+    http.Socket.handshake(move hs, deadline) catch {
+        std.sys.IoError { kind, .. } => fail Error { kind: if kind is .TimedOut { .Timeout } else { .Dispatch }, msg: "TLS handshake with ${p.url.host}: $kind" },
+        e => fail Error { kind: .Dispatch, msg: "TLS handshake with ${p.url.host}: $e" },
+    }
+}
+
+/// Sends one request, `head` complete with its blank line, and reads the reply. A kept connection
+/// the server closed meanwhile shows up as a failure before any reply byte: that one request is
+/// sent again on a new connection.
+pub fn Pool.send(p: Pool, head: [u8], body: [u8], head_only: bool, max_reply: u64, deadline: u64) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
+{
+    while move p.take_idle() is .Some(socket) {
+        let fresh = false
+        let reply = try exchange(mut socket, head, body, head_only, max_reply, deadline, mut fresh)
+        if reply is .Err(_) && fresh {
+            socket.close_before(0)
+            continue
+        }
+        return p.settle(move socket, move reply)?
+    }
+    let socket = p.dial(deadline)?
+    let fresh = false
+    let reply = try exchange(mut socket, head, body, head_only, max_reply, deadline, mut fresh)
+    p.settle(move socket, move reply)?
+}
+
+/// Keeps the connection for the next call if the reply left it in step, and hands on the reply.
+priv fn Pool.settle(p: Pool, move socket: http.Socket, move reply: Result<Reply, Error>) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    match move reply {
+        .Ok(r) => {
+            if r.keep { p.put_idle(move socket) } else { socket.close_before(0) }
+            r
+        },
+        .Err(e) => {
+            socket.close_before(0)
+            fail e
+        },
+    }
+}
+
+priv fn Pool.take_idle(p: Pool) -> Option<http.Socket> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    loop {
+        let conn = p.idle.with { mut idle => (try idle.pop_linear()).ok() }
+        match move conn {
+            .None => return .None,
+            .Some(Idle { socket, since }) => {
+                if now < since + IDLE_NS { return .Some(socket) }
+                socket.close_before(0)
+            },
+        }
+    }
+}
+
+priv fn Pool.put_idle(p: Pool, move socket: http.Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let conn = Idle { socket, since: std.sys.Clock.now() }
+    let extra = p.idle.with { mut idle =>
+        idle.push_linear(move conn)
+        if idle.len_linear() > IDLE_MAX { (try idle.pop_linear()).ok() } else { Option<Idle>.None }
+    }
+    if move extra is .Some(Idle { socket, .. }) { socket.close_before(0) }
+}
+
+/// Writes the request and reads the whole reply. `fresh` is set when the connection failed before
+/// any of the reply arrived.
+priv fn exchange(mut socket: http.Socket, head: [u8], body: [u8], head_only: bool, max_reply: u64, deadline: u64, mut fresh: bool) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let rx = std.bytes.Bytes.new()
+    fresh = true
+    if body.len() < READ_BYTES {
+        rx.push_bytes(head)
+        rx.push_bytes(body)
+        write(mut socket, rx, deadline)?
+        rx.clear()
+    } else {
+        write(mut socket, head, deadline)?
+        write(mut socket, body, deadline)?
+    }
+    let scan: u64 = 0
+    let parsed = loop {
+        let end = std.bytes.find(rx, scan, rx.len(), b"\r\n\r\n")
+        if end < rx.len() {
+            let reply = http.parse_reply_head(rx.view_range(0, end + 4), head_only) catch { _ => fail Error { kind: .Response, msg: "the reply is not HTTP/1.1" } }
+            if reply.status >= 200 { break reply }
+            rx.consume(end + 4)
+            scan = 0
+            continue
+        }
+        if rx.len() > http.MAX_REPLY_HEAD { fail Error { kind: .Response, msg: "the reply head is too large" } }
+        scan = if rx.len() > 3 { rx.len() - 3 } else { 0 }
+        if read(mut socket, mut rx, READ_BYTES, deadline)? == 0 { fail Error { kind: .Dispatch, msg: "the connection closed before a reply" } }
+        fresh = false
+    }
+    rx.consume(parsed.body_start)
+    let whole = true
+    match parsed.framing {
+        .Empty => (),
+        .Sized(len) => {
+            if len > max_reply { fail Error { kind: .Response, msg: "the reply body is too large" } }
+            while rx.len() < len {
+                if read(mut socket, mut rx, std.num.min(len - rx.len(), READ_BYTES), deadline)? == 0 { fail cut_off() }
+            }
+            whole = rx.len() == len
+            rx.truncate(len)
+        },
+        .Chunked => {
+            let out = std.bytes.Bytes.new()
+            let decoder = http.ChunkedDecoder.new()
+            loop {
+                let used = decoder.feed_bounded(rx, mut out, max_reply) catch { _ => fail Error { kind: .Response, msg: "the reply body is malformed or too large" } }
+                rx.consume(used)
+                if decoder.is_done() { break }
+                if read(mut socket, mut rx, READ_BYTES, deadline)? == 0 { fail cut_off() }
+            }
+            whole = rx.is_empty()
+            rx = out
+        },
+        .UntilClose => {
+            whole = false
+            while read(mut socket, mut rx, READ_BYTES, deadline)? > 0 {
+                if rx.len() > max_reply { fail Error { kind: .Response, msg: "the reply body is too large" } }
+            }
+        },
+    }
+    let close = std.text.ascii_lower_str(header_of(parsed.headers, "connection") ?? "") == "close"
+    Reply { status: parsed.status, keep: whole && parsed.minor == 1 && !close, headers: parsed.headers, body: rx }
+}
+
+priv fn cut_off() -> Error { Error { kind: .Response, msg: "the connection closed mid-reply" } }
+
+priv fn write(mut socket: http.Socket, bytes: [u8], deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    socket.write_all(bytes, deadline) catch {
+        std.sys.IoError { kind, .. } => fail Error { kind: if kind is .TimedOut { .Timeout } else { .Dispatch }, msg: "sending the request: $kind" },
+        e => fail Error { kind: .Dispatch, msg: "sending the request: $e" },
+    }
+}
+
+priv fn read(mut socket: http.Socket, mut rx: std.bytes.Bytes, max: u64, deadline: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    socket.read(mut rx, max, deadline) catch {
+        std.sys.IoError { kind, .. } => fail Error { kind: if kind is .TimedOut { .Timeout } else { .Dispatch }, msg: "reading the reply: $kind" },
+        e => fail Error { kind: .Dispatch, msg: "reading the reply: $e" },
+    }
+}
+
+/// GETs `url` on a connection of its own, which closes afterwards. `headers` is empty or whole lines.
+pub fn get(url: str, headers: str, max_reply: u64, deadline: u64) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } fails { Error }
+{
+    let parsed = http.parse_url(url) catch { _ => fail Error { kind: .Dispatch, msg: "not an HTTP URL" } }
+    let port = if parsed.port == http.default_port(parsed.scheme) { "" } else { ":${parsed.port}" }
+    let head = "GET ${parsed.target} HTTP/1.1\r\nHost: ${parsed.host}$port\r\n${headers}Connection: close\r\n\r\n"
+    let pool = Pool.new(parsed)?
+    let reply = try pool.send(head, b"", false, max_reply, deadline)
+    pool.close()
+    reply?
+}

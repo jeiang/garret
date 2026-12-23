@@ -96,13 +96,16 @@ pub struct Cells {
     priv shards: Vec<Atomic<u64>>
     priv width: u64
     priv gauges: Vec<Atomic<u64>>
+    /// Counters labelled with an issuer from the config, by exported name. They count requests that
+    /// verify a token, which cost far more than this lock.
+    priv issuers: Mutex<Map<str, u64>>
 }
 
 pub fn Cells.new(threads: u64) -> Cells {
     let gauges = Vec.zeroed_atomic_u64(std.Variants.count<Gauge>())
     let unset: [Atomic<u64>] = gauges.view_of()
     for i in 0..unset.len() { unset[i].store(UNSET, .Relaxed) }
-    Cells { shards: Vec.zeroed_atomic_u64(threads * shard_cells()), width: threads, gauges }
+    Cells { shards: Vec.zeroed_atomic_u64(threads * shard_cells()), width: threads, gauges, issuers: Mutex.new(Map.new()) }
 }
 
 /// `method` as [[Metrics.request]] labels it: anything but the standard five is `OTHER`, so a client
@@ -115,6 +118,8 @@ priv const CLASS_NAMES: [str; 5] = ["1xx", "2xx", "3xx", "4xx", "5xx"]
 
 pub shareable service Metrics default Metrics.Null {
     fn add(c: Count, n: u64)
+    /// Adds one to `name{issuer="...",key="value"}`; an empty `key` leaves that label out.
+    fn add_issuer(name: str, issuer: str, key: str, value: str)
     fn set(g: Gauge, value: i64)
     fn shift(g: Gauge, by: i64)
     fn observe(h: Hist, value: u64)
@@ -126,6 +131,7 @@ pub shareable service Metrics default Metrics.Null {
 
 pub layer Metrics.Null: Metrics {
     fn add(_c: Count, _n: u64) {}
+    fn add_issuer(_name: str, _issuer: str, _key: str, _value: str) {}
     fn set(_g: Gauge, _value: i64) {}
     fn shift(_g: Gauge, _by: i64) {}
     fn observe(_h: Hist, _value: u64) {}
@@ -133,8 +139,19 @@ pub layer Metrics.Null: Metrics {
     fn render(mut _out: std.bytes.Bytes) {}
 }
 
+priv fn Cells.close(move cells: Cells) {
+    let Cells { issuers, .. } = move cells
+    let _ = Mutex.into_inner(move issuers)
+}
+
 pub layer Metrics.Live(move cells: Cells): Metrics {
+    defer Cells.close(move cells)
     fn add(c: Count, n: u64) { cells.bump(c.tag(), n) }
+    fn add_issuer(name: str, issuer: str, key: str, value: str) {
+        let more = if key.is_empty() { "" } else { ",$key=\"$value\"" }
+        let series = "$name{issuer=\"$issuer\"$more}"
+        cells.issuers.with { mut counts => counts.insert(series.clone(), (counts.lookup(series) ?? 0) + 1) }
+    }
     fn set(g: Gauge, value: i64) {
         let gauges: [Atomic<u64>] = cells.gauges.view_of()
         gauges[g.tag()].store(value.to_u64(), .Relaxed)
@@ -214,6 +231,13 @@ priv fn Cells.render(cells: Cells, mut out: std.bytes.Bytes) {
         let (name, _) = split_series(c.name())
         type_line(mut out, mut last, name, "counter")
         out.push_str("${c.name()} $n\n")
+    }
+    let named = cells.issuers.with { mut counts => counts.entries() }
+    named.sort_by { a, b => a.0.cmp(b.0) }
+    for (series, n) in named {
+        let (name, _) = split_series(series)
+        type_line(mut out, mut last, name, "counter")
+        out.push_str("$series $n\n")
     }
     for g in std.Variants.values<Gauge>() {
         let raw = gauges[g.tag()].load(.Relaxed)
