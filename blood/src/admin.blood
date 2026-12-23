@@ -294,20 +294,24 @@ priv fn fsck_now(server: Server, verify_sizes: bool, repair: bool, drained: str)
     garret.Metrics.set(.FsckDangling, dangling_count)
     garret.Metrics.set(.FsckMismatches, mismatched_count)
     garret.Metrics.set(.FsckOrphans, orphans.len().to_i64())
-    let repaired: u64 = 0
-    if repair {
-        for f in findings {
-            // Only the row the walk saw: a re-push rewrites `created_at`, and its Blob is back.
-            let deleted = with_db(server) { conn =>
-                db.created_at(conn, f.row.hash)? == .Some(f.row.created_at) && db.delete_object(conn, f.row.hash)? is .Some(_)
-            } catch { e => fail Error { msg: e.msg } }
-            if deleted {
-                repaired += 1
-                garret.Metrics.add(if f.s3_size is .None { .RepairedDangling } else { .RepairedMismatch }, 1)
-            }
+    let repaired = if repair { delete_rows(server, findings)? } else { 0 }
+    "{\"fsck\":{\"dangling\":[${dangling.into_str_lossy()}],\"size_mismatches\":[${mismatched.into_str_lossy()}],\"orphans\":${std.json.encode(orphans)},\"repaired\":$repaired,\"quiesce_drained\":$drained}}"
+}
+
+/// Deletes the rows found, never their Blobs, and answers how many went. Only the row the walk saw goes:
+/// a re-push rewrites `created_at`, and its Blob is back.
+priv fn delete_rows(server: Server, findings: [Finding]) -> u64 needs { sqlite.C, garret.Metrics, std.sys.Clock } fails { Error } {
+    let count: u64 = 0
+    for f in findings {
+        let deleted = with_db(server) { conn =>
+            db.created_at(conn, f.row.hash)? == .Some(f.row.created_at) && db.delete_object(conn, f.row.hash)? is .Some(_)
+        } catch { e => fail Error { msg: e.msg } }
+        if deleted {
+            count += 1
+            garret.Metrics.add(if f.s3_size is .None { .RepairedDangling } else { .RepairedMismatch }, 1)
         }
     }
-    "{\"fsck\":{\"dangling\":[${dangling.into_str_lossy()}],\"size_mismatches\":[${mismatched.into_str_lossy()}],\"orphans\":${std.json.encode(orphans)},\"repaired\":$repaired,\"quiesce_drained\":$drained}}"
+    count
 }
 
 /// Writes a consistent copy of the database to `dest` while both servers keep running, on a

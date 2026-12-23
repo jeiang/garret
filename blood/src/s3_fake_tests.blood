@@ -29,7 +29,7 @@ priv fn page_of(h: Held, mut at: Lister) -> Option<Vec<Blob>> {
     .Some(out)
 }
 
-pub layer Blobs.Fake(move held: std.sync.Shared<Mutex<Held>>): Blobs {
+pub layer Blobs.Fake(move held: std.sync.Shared<Mutex<Held>>): Blobs needs { std.sys.Clock } {
     fn put(key: str, body: [std.bytes.Bytes]) fails { Error } {
         held.with_mutex { mut h =>
             h.calls.push("put $key ${len_of(body)}")
@@ -41,6 +41,8 @@ pub layer Blobs.Fake(move held: std.sync.Shared<Mutex<Held>>): Blobs {
         "id"
     }
     fn upload_part(_key: str, _upload_id: str, number: u64, body: [std.bytes.Bytes]) -> str fails { Error } {
+        // Long enough for whoever does not wait for a part to be caught.
+        std.sys.Clock.sleep(std.time.millis(20))
         held.with_mutex { mut h => h.calls.push("part $number ${len_of(body)}") }
         "tag$number"
     }
@@ -64,17 +66,27 @@ pub layer Blobs.Fake(move held: std.sync.Shared<Mutex<Held>>): Blobs {
     fn pending() -> Vec<Pending> fails { Error } { held.with_mutex { mut h => h.pending.clone() } }
 }
 
-/// A bucket whose deletes say they began on `entered` and wait for `leave`.
+/// A bucket holding the Blob `aaa…`, whose deletes, and whose listing after that Blob, say they began on
+/// `entered` and wait for `leave`.
 pub layer Blobs.Paused(move entered: std.sync.Shared<std.sync.Semaphore>, move leave: std.sync.Shared<std.sync.Semaphore>): Blobs {
     fn put(_key: str, _body: [std.bytes.Bytes]) fails { Error } { fail Error { msg: "unused" } }
     fn create_multipart(_key: str) -> str fails { Error } { fail Error { msg: "unused" } }
     fn upload_part(_key: str, _upload_id: str, _number: u64, _body: [std.bytes.Bytes]) -> str fails { Error } { fail Error { msg: "unused" } }
     fn complete_multipart(_key: str, _upload_id: str, _etags: [str]) fails { Error } { fail Error { msg: "unused" } }
     fn abort_multipart(_key: str, _upload_id: str) fails { Error } { fail Error { msg: "unused" } }
-    fn delete(_keys: [str]) fails { Error } {
+    fn delete(keys: [str]) fails { Error } {
+        if keys.is_empty() { return }
         entered.with { s => s.release(1) }
         leave.with { s => s.acquire(1) }
     }
-    fn next_page(mut _at: Lister) -> Option<Vec<Blob>> fails { Error } { .None }
+    fn next_page(mut at: Lister) -> Option<Vec<Blob>> fails { Error } {
+        if at.last_key == "" {
+            at.last_key = "a"
+            return .Some([Blob { hash: std.text.repeat("a", 32), age_secs: std.i64.MAX, size: 5 }])
+        }
+        entered.with { s => s.release(1) }
+        leave.with { s => s.acquire(1) }
+        .None
+    }
     fn pending() -> Vec<Pending> fails { Error } { [] }
 }

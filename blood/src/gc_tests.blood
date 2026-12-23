@@ -187,6 +187,41 @@ test "the sweep deletes only old blobs that have no row and no claim" {
     }
 }
 
+test "the sweep keeps a blob whose row lands, or whose path is claimed, after it was listed" {
+    provide { std.sys.Host, sqlite.C, std.tasks.PoolTasks } {
+        provide { garret.Metrics.Null, std.Log.Null, Fixed } {
+            for lands in [true, false] {
+                let t = Rig.new()?
+                defer t.close()
+                let server: view Server = t.server
+                let (entered, leave) = (std.sync.Shared.new(std.sync.Semaphore.new(0)), std.sync.Shared.new(std.sync.Semaphore.new(0)))
+                let ready = false
+                provide { s3.Blobs.Paused(entered.share(), leave.share()) } {
+                    scope {
+                        let pass = fork { let _ = try sweep(server) }
+                        entered.with { s => s.acquire(1) }
+                        let claim = try server.flights.claim(db.h("a"))
+                        ready = if lands { (try db.insert_object(server.conn, db.fixture("a", []), NOW)) is .Ok(_) } else { claim is .Ok(_) }
+                        // A row lands before its upload's claim goes.
+                        let held = if lands {
+                            if move claim is .Ok(c) { server.flights.release(move c) }
+                            Option<inflight.Claim>.None
+                        } else { claim.ok() }
+                        // Enough for a delete too, which would say so on `entered`.
+                        leave.with { s => s.release(2) }
+                        pass.join_ok()
+                        if move held is .Some(c) { server.flights.release(move c) }
+                    }
+                }
+                let deletes = entered.with { s => s.available_permits() }
+                entered.release()
+                leave.release()
+                assert ready && deletes == 0 && holder(t, db.h("a")) == ""
+            }
+        }
+    }
+}
+
 test "the walk pairs every blob with its row across pages" {
     provide { sqlite.C, garret.Metrics.Null, Fixed } {
         let t = Rig.new()?
@@ -209,36 +244,53 @@ test "the walk pairs every blob with its row across pages" {
     }
 }
 
-/// What fsck reports about `t`, and afterwards the rows left.
+/// The letters of what fsck reports: dangling rows; size mismatches; orphans.
 priv fn checked(t: Rig, verify_sizes: bool, repair: str) -> str needs { sqlite.C, garret.Metrics, std.sys.Clock, s3.Blobs } fails { Error } {
     let c = std.json.Cursor.new(fsck(t.server, verify_sizes, repair)?).field("fsck") ?? fail Error { msg: "no report" }
     let out = ""
-    for list in ["dangling", "size_mismatches"] {
+    for list in ["dangling", "size_mismatches", "orphans"] {
         let rest = c.field(list) ?? fail Error { msg: "no $list" }
         while (rest.next_elem() ?? .None) is .Some(row) { out.push((row.field("store_path_hash") ?? row).as_str() ?? "?" ) }
         out.push(";")
     }
-    out.replace(db.h("a"), "a").replace(db.h("b"), "b").replace(db.h("c"), "c")
+    out.replace(db.h("a"), "a").replace(db.h("b"), "b").replace(garret.blob_key(db.h("z")), "z")
 }
 
 test "fsck finds rows without their blob and leaves pushes under way alone" {
     provide { sqlite.C, garret.Metrics.Null, Fixed } {
         let t = Rig.new()?
         defer t.close()
-        // a lost its Blob; b's has another size; c is fine; d is young and f is being uploaded.
+        // a lost its Blob; b's has another size; c is fine; d is young and f is being uploaded. z is an
+        // orphan; x is one too, but young, and y is being uploaded.
         for c in ["a", "b", "c", "f"] { put(t, c, [], NOW - 2 * DAY)? }
         put(t, "d", [], NOW - 5)?
         t.bucket.with_mutex { mut h =>
             for c in ["a", "d", "f"] { let _ = h.blobs.remove(db.h(c)) }
             h.put(db.h("b"), 2 * DAY, 6)
+            for c in ["y", "z"] { h.put(db.h(c), 2 * DAY, 5) }
+            h.put(db.h("x"), 5, 5)
         }
+        let blob_claim = try t.server.flights.claim(db.h("y"))
         let claim = try t.server.flights.claim(db.h("f"))
         let (plain, sized, repaired) = provide { s3.Blobs.Fake(t.bucket.share()) } {
             (try checked(t, false, "no"), try checked(t, true, "no"), try checked(t, true, "live"))
         }
         if move claim is .Ok(c) { t.server.flights.release(move c) }
-        assert plain == .Ok("a;;") && sized == .Ok("a;b;") && repaired == .Ok("a;b;")
+        if move blob_claim is .Ok(c) { t.server.flights.release(move c) }
+        assert plain == .Ok("a;;z;") && sized == .Ok("a;b;z;") && repaired == .Ok("a;b;z;")
         // Only rows go: a Blob without one is the sweep's.
-        assert rows(t)? == "cdf" && blobs(t) == "bc"
+        assert rows(t)? == "cdf" && blobs(t) == "bcxyz"
+    }
+}
+
+test "a repair spares a row pushed again since it was listed" {
+    provide { sqlite.C, garret.Metrics.Null, Fixed } {
+        let t = Rig.new()?
+        defer t.close()
+        for c in ["a", "b"] { put(t, c, [], 100)? }
+        let findings: Vec<Finding> = []
+        for row in db.objects_after(t.server.conn, "")? { findings.push(Finding { row: row.clone(), s3_size: .None }) }
+        put(t, "a", [], 200)?
+        assert delete_rows(t.server, findings)? == 1 && rows(t)? == "a"
     }
 }

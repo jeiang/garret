@@ -1,0 +1,182 @@
+namespace pusher
+
+priv const STORE: str = "/nix/store"
+
+/// `len` bytes that do not compress, the same every time.
+@overflow(wrap)
+priv fn noise(len: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(len + 8)
+    let x: u64 = 0x9e37_79b9_7f4a_7c15
+    while out.len() < len {
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        out.push_u64_le(x)
+    }
+    out.truncate(len)
+    out.into_vec()
+}
+
+priv fn hash_of(nar: [u8]) -> str { garret.sha256_nix32(std.crypto.sha256(nar)) }
+
+/// Why a compressed body claimed to be `hash` and `size` is refused, or `""`. Fed in two pieces.
+priv fn verdict(body: [u8], hash: str, size: u64) -> str {
+    let budget = Budget.new(0)
+    let check = new_check(budget, hash, size)
+    let checked = try {
+        feed(mut check, body[..body.len() / 2])?
+        feed(mut check, body[body.len() / 2..])?
+        finish(mut check)?
+    }
+    budget.close()
+    match checked { .Ok(_) => "", .Err(.Refused { why }) => why.clone(), .Err(_) => "another failure" }
+}
+
+test "a NAR passes only as exactly what was claimed" {
+    let nar = std.bytes.of_str(std.text.repeat("some nar bytes. ", 20_000))
+    let packed = std.compress.zstd.compress(nar)
+    let (hash, size) = (hash_of(nar), nar.len())
+    assert verdict(packed, hash, size) == ""
+    assert verdict(packed, hash_of(b"else"), size).starts_with("NarHash is $hash")
+    assert verdict(packed, hash, size + 1) == "NarSize is $size, not the claimed ${size + 1}"
+    assert verdict(packed, hash, size - 1) == "NAR is larger than its claimed NarSize ${size - 1}"
+    assert verdict(packed.view_of()[..packed.len() - 1], hash, size) == "NAR stream ended mid-frame"
+    assert verdict(nar, hash, size).starts_with("NAR is not a valid zstd stream")
+    assert verdict([], hash, 0) == "NAR stream ended mid-frame"
+}
+
+test "a NAR may span frames and end on a buffer boundary" {
+    let half = std.bytes.of_str(std.text.repeat("n", 262_144))
+    let nar = half.clone()
+    nar.push_bytes(half)
+    let packed = std.compress.zstd.compress(half)
+    packed.push_bytes(std.compress.zstd.compress(half))
+    assert verdict(packed, hash_of(nar), nar.len()) == ""
+}
+
+test "padding that decodes to nothing is refused" {
+    let nar = std.bytes.of_str("small")
+    let padded = std.bytes.Bytes.from_vec(std.compress.zstd.compress(nar))
+    // One skippable frame larger than the bound's slack.
+    padded.push_u32_le(0x184D_2A50)
+    padded.push_u32_le(2_097_152)
+    padded.resize(padded.len() + 2_097_152, 0)
+    assert verdict(padded, hash_of(nar), nar.len()).contains("zstd bound")
+}
+
+test "a bomb stops at its claim and a wide window is refused" {
+    let bomb: Vec<u8> = []
+    let encoder = std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions { window_log: 20 })
+    encoder.push(std.bytes.of_str(std.text.repeat("a", 50_000_000)), mut bomb)
+    encoder.finish(mut bomb)?
+    assert verdict(bomb, "x", 1000) == "NAR is larger than its claimed NarSize 1000"
+    // A frame header alone: no content size, and a window of 16 MiB.
+    assert verdict([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x70, 0x01, 0x00, 0x00], hash_of(b""), 0).starts_with("NAR is not a valid zstd stream")
+}
+
+priv fn claim(path: str, refs: [str], move deriver: Option<str>, move ca: Option<str>) -> Preamble {
+    Preamble { store_path: path.clone(), nar_hash: "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=", nar_size: 7, references: std.slice.to_vec(refs), deriver, ca }
+}
+
+priv fn refused(p: Preamble) -> bool { (try claimed_object(db.h("a"), p, STORE, "i#me")) is .Err(.Refused { .. }) }
+
+test "a preamble becomes an object of basenames, references sorted" {
+    let (a, b) = (db.h("a"), db.h("b"))
+    let object = claimed_object(a, claim("$STORE/$a-hello-2.12.1", ["$STORE/$b-glibc", "$STORE/$a-hello-2.12.1"], .Some("$STORE/$b-hello.drv"), .Some("fixed:r:sha256:x")), STORE, "i#me")?
+    assert object.name == "hello-2.12.1" && object.references == ["$a-hello-2.12.1", "$b-glibc"] && object.deriver == .Some("$b-hello.drv")
+    assert object.nar_hash == "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73" && object.pushed_by == .Some("i#me")
+}
+
+test "a preamble that could put anything unsigned into a narinfo is refused" {
+    let (a, b) = (db.h("a"), db.h("b"))
+    let good = "$STORE/$a-hello"
+    assert !refused(claim(good, [], .None, .None))
+    // The URL's hash only as a part of the name, another store, and names nix would not accept.
+    for path in ["$STORE/$b-hello-$a", "/other/store/$a-hello", "$STORE/$a-h\u{e9}llo", "$STORE/$a", "$STORE/$a-x/../../$b-y"] { assert refused(claim(path, [], .None, .None)) }
+    assert refused(claim(good, ["$STORE/${std.text.repeat("a", 31)}\u{e9}-x"], .None, .None))
+    // These are printed raw and not signed: a newline would add lines to the narinfo.
+    assert refused(claim(good, [], .Some("$STORE/$b-x.drv\nSig: forged:AAAA"), .None))
+    assert refused(claim(good, [], .None, .Some("fixed:r:sha256:x\nSig: forged:AAAA")))
+}
+
+/// Uploads `body` as a NAR claimed to be `hash` and `size`, and answers what the bucket was asked, or
+/// the failure. Parts are 1 MiB; `lanes` threads check them.
+priv fn stored(move body: Vec<u8>, declared: u64, hash: str, size: u64, lanes: u64) -> Vec<str>
+    needs { sqlite.C, garret.Metrics, std.sys.Host, std.sys.Unix, std.tasks.Tasks, std.Log } fails { config.Error, sqlite.Error, std.sys.IoError }
+{
+    let cfg = config.parse_pusher(TOML)?
+    cfg.limits = config.Limits { part_size: 1_048_576, max_parts_in_flight: 2, max_in_flight_bytes: 4_194_304 }
+    let waiter = serve.Waiter { poller: std.sys.Poll.open()? }
+    defer { let _ = try std.sys.Poll.close(mut waiter.poller) }
+    let conn = db.connect(":memory:", true)?
+    defer conn.close()
+    let (near, far) = std.sys.Unix.pair_nonblocking()?
+    let server = new_server(cfg, [], conn, lanes)
+    let bucket = std.sync.Shared.new_mutex(s3.Held {})
+    // The client has gone after what it sent.
+    std.sys.Net.close_quiet(move far)
+    let call = serve.Call {
+        fd: near, rx: std.bytes.Bytes.from_vec(body), head: http.RequestHead { method: .Put, target: std.bytes.Span { off: 0, len: 0 }, path_len: 0, minor: 1, headers: std.bytes.Span { off: 0, len: 0 }, header_count: 0, content_length: declared, chunked: false, keep_alive: true },
+        head_bytes: std.bytes.Bytes.new(), body: .Sized(declared), wants_continue: false, reply: serve.Reply {},
+    }
+    let outcome = provide { s3.Blobs.Fake(bucket.share()) } {
+        scope {
+            let sending = fork { send_parts(server) }
+            let checking = fork { std.tasks.parallel_for(server.lanes.len_linear()) { i => run_lane(server.lanes[i]) } }
+            let line = open_line(server, new_check(server.budget, hash, size))
+            let result = try store_nar(server, mut call, mut waiter, "nar/x.nar.zst", std.bytes.Bytes.new(), max_compressed(size), mut line)
+            settle(server, mut line)
+            server.parts.close()
+            for i in 0..server.lanes.len_linear() { server.lanes[i].steps.close() }
+            sending.join_ok()
+            checking.join_ok()
+            result
+        }
+    }
+    let serve.Call { fd, .. } = move call
+    std.sys.Net.close_quiet(move fd)
+    let free = server.budget.permits.available_permits() == server.budget.total
+    server.close()
+    let calls = bucket.with_mutex { mut h => h.calls.clone() }
+    bucket.release_mutex()
+    calls.push(match outcome { .Ok(n) => "stored $n", .Err(.Refused { why }) => "refused: $why", .Err(.ClientBody { why }) => "client: $why", .Err(.Storage { why }) => "storage: $why", .Err(.Internal { why }) => "internal: $why" })
+    if !free { calls.push("budget leaked") }
+    calls
+}
+
+/// The calls without their keys, parts sorted: they may land in any order, but none after an abort.
+priv fn summary(calls: Vec<str>) -> str {
+    let (parts, out): (Vec<str>, Vec<str>) = ([], [])
+    for c in calls {
+        if !c.starts_with("part ") { out.push(c.replace(" nar/x.nar.zst", "")) }
+        else if out.contains("abort id") { out.push("late $c") }
+        else { parts.push(c.clone()) }
+    }
+    parts.sort()
+    "${std.text.join(parts, ", ")} | ${std.text.join(out, ", ")}"
+}
+
+test "a big NAR is stored in parts, checked here or on a lane" {
+    provide { std.sys.Host, sqlite.C, garret.Metrics.Null, std.Log.Null, std.tasks.PoolTasks } {
+        let nar = noise(2_600_000)
+        let packed = std.compress.zstd.compress(nar)
+        let last = packed.len() - 2 * 1_048_576
+        for lanes in [0u64, 1u64] {
+            assert summary(stored(packed.clone(), packed.len(), hash_of(nar), nar.len(), lanes)?) == "part 1 1048576, part 2 1048576, part 3 $last | create, complete tag1,tag2,tag3, stored ${packed.len()}"
+            // Forged: the parts already sent land first, then the upload is aborted, and nothing is completed.
+            let forged = summary(stored(packed.clone(), packed.len(), hash_of(b"else"), nar.len(), lanes)?)
+            assert forged.starts_with("part 1 1048576, part 2 1048576 | create, abort id, refused: NarHash is")
+            // The client goes away mid-body.
+            assert summary(stored(std.slice.to_vec(packed.view_of()[..2_000_000]), packed.len(), hash_of(nar), nar.len(), lanes)?).starts_with("part 1 1048576 | create, abort id, client: reading request body")
+        }
+    }
+}
+
+test "a small NAR is one request, and nothing is asked for a refused one" {
+    provide { std.sys.Host, sqlite.C, garret.Metrics.Null, std.Log.Null, std.tasks.PoolTasks } {
+        let nar = std.bytes.of_str("tiny")
+        let packed = std.compress.zstd.compress(nar)
+        assert summary(stored(packed.clone(), packed.len(), hash_of(nar), 4, 0)?) == " | put ${packed.len()}, stored ${packed.len()}"
+        assert summary(stored(packed.clone(), packed.len(), hash_of(b"else"), 4, 0)?).starts_with(" | refused: NarHash is")
+    }
+}
