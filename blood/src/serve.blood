@@ -437,7 +437,7 @@ pub fn Call.read_body(mut c: Call, mut waiter: Waiter, mut out: std.bytes.Bytes,
                 return got
             }
             let rx = std.mem.take(mut c.rx)
-            let got = try c.receive(mut waiter, mut rx, max, idle_ns)
+            let got = try c.receive(mut waiter, mut rx, std.num.min(max, 65_536), idle_ns)
             c.rx = rx
             let _ = got?
         }

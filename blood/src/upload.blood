@@ -9,8 +9,10 @@ priv const MAX_WINDOW: u64 = 8_388_608
 priv const COMPRESSED_SLACK: u64 = 65_536
 /// Largest preamble accepted. Real ones are a few KiB of JSON.
 priv const MAX_PREAMBLE: u64 = 1_048_576
-/// Body bytes read, checked and stored at a time while they are still in the CPU's cache.
-priv const READ_BYTES: u64 = 262_144
+/// The pieces bodies are received, checked, held and sent in.
+priv const CHUNK: u64 = 262_144
+/// Output bytes decoded between two looks at the claimed NarSize.
+priv const DECODE_STEP: u64 = 1_048_576
 
 /// Why an upload was not stored.
 @derive(Eq, Show)
@@ -67,19 +69,18 @@ priv fn max_compressed(nar_size: u64) -> u64 {
 }
 
 /// Decompresses and hashes a NAR as it passes, and refuses it once it cannot match its claim.
-priv struct Check {
+pub struct Check {
     decoder: std.compress.zstd.Decoder
     hash: std.crypto.Sha256
     nar_hash: str
     nar_size: u64
+    /// Compressed bytes seen, and the most there may be.
     compressed: u64 = 0
     max: u64
 }
 
-priv fn new_check(nar_hash: str, nar_size: u64) -> Check {
-    // The size cap stops a decompression bomb at the claim.
-    let decoder = std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions.strict_window(nar_size, MAX_WINDOW))
-    Check { decoder, hash: std.crypto.Sha256.new(), nar_hash: nar_hash.clone(), nar_size, max: max_compressed(nar_size) }
+priv fn new_check(budget: Budget, nar_hash: str, nar_size: u64) -> Check {
+    Check { decoder: budget.decoder(), hash: std.crypto.Sha256.new(), nar_hash: nar_hash.clone(), nar_size, max: max_compressed(nar_size) }
 }
 
 priv fn feed(mut c: Check, chunk: [u8]) fails { Failure } {
@@ -89,14 +90,18 @@ priv fn feed(mut c: Check, chunk: [u8]) fails { Failure } {
     if c.compressed > c.max {
         fail Failure.Refused { why: "compressed body exceeds ${c.max} bytes, the zstd bound for the claimed NarSize ${c.nar_size}" }
     }
-    decode(mut c.decoder, mut c.hash, chunk) catch {
-        std.compress.zstd.Error.OutputTooLarge => fail Failure.Refused { why: "NAR is larger than its claimed NarSize ${c.nar_size}" },
-        e => fail Failure.Refused { why: "NAR is not a valid zstd stream: $e" },
+    let at: u64 = 0
+    loop {
+        let (used, made) = decode(mut c.decoder, mut c.hash, chunk[at..]) catch { e => fail Failure.Refused { why: "NAR is not a valid zstd stream: $e" } }
+        at += used
+        // Looked at between steps, so a decompression bomb stops at the claim.
+        if c.decoder.bytes_out() > c.nar_size { fail Failure.Refused { why: "NAR is larger than its claimed NarSize ${c.nar_size}" } }
+        if used == 0 && made == 0 { return }
     }
 }
 
-priv fn decode(mut decoder: std.compress.zstd.Decoder, mut hash: std.crypto.Sha256, chunk: [u8]) fails { std.compress.zstd.Error } {
-    let _ = decoder.drain_with(chunk, 0) { bytes => hash.update(bytes) }?
+priv fn decode(mut decoder: std.compress.zstd.Decoder, mut hash: std.crypto.Sha256, chunk: [u8]) -> (u64, u64) fails { std.compress.zstd.Error } {
+    decoder.drain_with(chunk, DECODE_STEP) { bytes => hash.update(bytes) }?
 }
 
 /// Ends the check: succeeds only for a NAR that is exactly what was claimed.
@@ -111,37 +116,81 @@ priv fn finish(mut c: Check) fails { Failure } {
 /// Bytes one permit of the [[Budget]] stands for.
 priv const PERMIT: u64 = 16_384
 
-/// Bounds the memory of all upload buffers together.
+/// Bounds the memory of all upload bodies together. What one upload is done with serves the next,
+/// until [[Budget.trim]].
 pub struct Budget {
     permits: std.sync.Semaphore
     total: u64
+    chunks: Mutex<Vec<std.bytes.Bytes>>
+    decoders: Mutex<Vec<std.compress.zstd.Decoder>>
 }
 
-/// Memory taken from the [[Budget]]. It is linear, so every path gives it back.
+/// The body of one part. It is linear, so every path gives its memory back.
 pub linear struct Buffer {
-    bytes: std.bytes.Bytes
+    chunks: Vec<std.bytes.Bytes>
+    len: u64
     permits: u64
 }
 
 pub fn Budget.new(max_bytes: u64) -> Budget {
     let total = max_bytes / PERMIT
-    Budget { permits: std.sync.Semaphore.new(total), total }
+    Budget { permits: std.sync.Semaphore.new(total), total, chunks: Mutex.new([]), decoders: Mutex.new([]) }
 }
 
-/// Waits until `bytes` more fit in the budget.
+pub fn Budget.close(move b: Budget) {
+    let Budget { chunks, decoders, .. } = move b
+    let _ = Mutex.into_inner(move chunks)
+    let _ = Mutex.into_inner(move decoders)
+}
+
+/// Waits until `bytes` more fit in the budget. The memory itself is taken as the body arrives.
 pub fn Budget.take(b: Budget, bytes: u64) -> Buffer needs { garret.Metrics, std.sys.Clock } {
     let permits = std.num.min((bytes + PERMIT - 1) / PERMIT, b.total)
     let from = std.sys.Clock.now()
     b.permits.acquire(permits)
     garret.Metrics.observe(.BufferWait, std.sys.Clock.now() - from)
     garret.Metrics.shift(.BufferBytes, (permits * PERMIT).to_i64())
-    Buffer { bytes: std.bytes.Bytes.with_capacity(bytes), permits }
+    Buffer { chunks: [], len: 0, permits }
 }
 
 pub fn Budget.give(b: Budget, move buffer: Buffer) needs { garret.Metrics } {
-    let Buffer { permits, .. } = move buffer
+    let Buffer { chunks, permits, .. } = move buffer
+    b.chunks.with { mut spare =>
+        for chunk in move chunks {
+            chunk.clear()
+            spare.push(chunk)
+        }
+    }
     garret.Metrics.shift(.BufferBytes, -(permits * PERMIT).to_i64())
     b.permits.release(permits)
+}
+
+/// An empty chunk.
+pub fn Budget.chunk(b: Budget) -> std.bytes.Bytes {
+    b.chunks.with { mut spare => (try spare.pop()).ok() } ?? std.bytes.Bytes.with_capacity(CHUNK)
+}
+
+/// A decoder with no stream begun.
+pub fn Budget.decoder(b: Budget) -> std.compress.zstd.Decoder {
+    b.decoders.with { mut spare => (try spare.pop()).ok() } ?? std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions.strict_window(std.u64.MAX, MAX_WINDOW))
+}
+
+/// Keeps a finished check's decoder, whose window is most of an upload's memory.
+pub fn Budget.keep(b: Budget, move check: Check) {
+    let Check { decoder, .. } = move check
+    decoder.reset()
+    let held: Option<std.compress.zstd.Decoder> = .Some(decoder)
+    b.decoders.with { mut spare => if std.mem.replace<Option<std.compress.zstd.Decoder>>(mut held, .None) is .Some(d) { spare.push(d) } }
+}
+
+/// Gives the spare memory back to the system.
+pub fn Budget.trim(b: Budget) {
+    let chunks = b.chunks.with { mut spare => std.mem.take(mut spare) }
+    let decoders = b.decoders.with { mut spare => std.mem.take(mut spare) }
+    if chunks.is_empty() && decoders.is_empty() { return }
+    chunks = []
+    decoders = []
+    let _ = std.mem.trim_heap()
 }
 
 /// One part on its way to S3, for a sender thread.
@@ -171,23 +220,136 @@ pub struct Sent {
 priv fn send_parts(server: Server) needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } {
     while move (try server.parts.recv()) is .Ok(part) {
         let Part { key, upload_id, number, buffer, back } = move part
-        let etag = try server.storage.upload_part(key, upload_id, number, buffer.bytes)
+        let etag = try server.storage.upload_part(key, upload_id, number, buffer.chunks)
         server.budget.give(move buffer)
         let _ = back.send(Sent { number, etag })
         back.release()
     }
 }
 
-/// Reads the body into `into` until it holds `cap` bytes, checking each read: `true` once the body
+/// Most uploads whose NAR is checked on a thread of its own, a few chunks behind the one receiving
+/// it. With more running than this, or half the processors, a lane would only compete with them.
+priv const MAX_LANES: u64 = 4
+/// Smallest NAR worth a lane: checking a smaller one takes less than handing it over.
+priv const LANE_MIN: u64 = 1_048_576
+/// Chunks a lane may fall behind.
+priv const LANE_DEPTH: u64 = 8
+
+/// A thread that checks one upload's NAR at a time.
+pub struct Lane {
+    steps: std.sync.Channel<Step>
+    /// One answer per chunk and one for the end, in order.
+    answers: std.sync.Channel<Checked>
+}
+
+pub enum Step {
+    Begin { check: Check },
+    Chunk { bytes: std.bytes.Bytes },
+    End,
+}
+
+pub enum Checked {
+    /// The chunk again, and why the NAR is refused if it is.
+    Chunk { bytes: std.bytes.Bytes, fault: Option<Failure> },
+    End { check: Check },
+}
+
+pub fn Lane.new() -> Lane { Lane { steps: std.sync.Channel.unbounded(), answers: std.sync.Channel.unbounded() } }
+pub fn Lane.close(move lane: Lane) {
+    let Lane { steps, answers } = move lane
+    steps.release()
+    answers.release()
+}
+
+/// Checks one upload after another until the lane closes.
+priv fn run_lane(lane: Lane) {
+    while move (try lane.steps.recv()) is .Ok(.Begin { check }) {
+        let fault: Option<Failure> = .None
+        while move (try lane.steps.recv()) is .Ok(.Chunk { bytes }) {
+            if fault is .None && (try feed(mut check, bytes)) is .Err(e) { fault = .Some(e.clone()) }
+            let _ = lane.answers.send(Checked.Chunk { bytes, fault: fault.clone() })
+        }
+        let _ = lane.answers.send(Checked.End { check })
+    }
+}
+
+/// How one upload's NAR is checked: here as it is read, or on a lane.
+priv struct Line {
+    /// The check, but nothing while a lane has it.
+    check: Vec<Check>
+    lane: Option<u64>
+    /// Chunks the lane still has, and their bytes.
+    pending: u64 = 0
+    ahead: u64 = 0
+}
+
+priv fn open_line(server: Server, move check: Check) -> Line {
+    if check.nar_size >= LANE_MIN && server.flights.uploads() <= server.lanes.len_linear() && server.free_lanes.try_recv() is .Ok(i) {
+        let _ = server.lanes[i].steps.send(Step.Begin { check })
+        return Line { check: [], lane: .Some(i) }
+    }
+    Line { check: [check], lane: .None }
+}
+
+/// Gives a chunk to the lane.
+priv fn hand_over(server: Server, mut line: Line, i: u64, move bytes: std.bytes.Bytes) {
+    line.pending += 1
+    line.ahead += bytes.len()
+    let _ = server.lanes[i].steps.send(Step.Chunk { bytes })
+}
+
+/// Waits for the lane's oldest chunk and puts it behind the others in `into`.
+priv fn take_back(server: Server, mut line: Line, i: u64, mut into: Buffer) fails { Failure } {
+    if move (try server.lanes[i].answers.recv()) is .Ok(.Chunk { bytes, fault }) {
+        line.pending -= 1
+        line.ahead -= bytes.len()
+        into.len += bytes.len()
+        into.chunks.push(bytes)
+        if fault is .Some(f) { fail f.clone() }
+    }
+}
+
+/// Takes the check back from the lane, if one has it, and frees the lane.
+priv fn settle(server: Server, mut line: Line) {
+    let .Some(i) = line.lane else { return }
+    let _ = server.lanes[i].steps.send(Step.End)
+    while move (try server.lanes[i].answers.recv()) is .Ok(answer) {
+        if move answer is .End { check } {
+            line.check.push(check)
+            break
+        }
+    }
+    line.lane = .None
+    line.pending = 0
+    line.ahead = 0
+    let _ = server.free_lanes.send(i)
+}
+
+/// Reads the body into `into` until it holds `cap` bytes, checking as it goes: `true` once the body
 /// has ended.
-priv fn fill(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, mut into: std.bytes.Bytes, cap: u64, mut nar: Check) -> bool
+priv fn fill(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, mut into: Buffer, cap: u64, mut line: Line) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure }
 {
-    while into.len() < cap {
-        let from = into.len()
-        let got = read_some(server, mut call, mut waiter, mut into, std.num.min(cap - from, READ_BYTES))?
+    let ended = false
+    if line.lane is .Some(i) {
+        while !ended && into.len + line.ahead < cap {
+            let chunk = server.budget.chunk()
+            let room = std.num.min(CHUNK, cap - into.len - line.ahead)
+            while !ended && chunk.len() < room { ended = read_some(server, mut call, mut waiter, mut chunk, room - chunk.len())? == 0 }
+            if !chunk.is_empty() { hand_over(server, mut line, i, chunk) }
+            while line.pending > LANE_DEPTH { take_back(server, mut line, i, mut into)? }
+        }
+        while line.pending > 0 { take_back(server, mut line, i, mut into)? }
+        return ended || call.body_done()
+    }
+    while into.len < cap {
+        if into.chunks.is_empty() || into.chunks[into.chunks.len() - 1].len() == CHUNK { into.chunks.push(server.budget.chunk()) }
+        let last = into.chunks.len() - 1
+        let from = into.chunks[last].len()
+        let got = read_some(server, mut call, mut waiter, mut into.chunks[last], std.num.min(cap - into.len, CHUNK - from))?
         if got == 0 { return true }
-        feed(mut nar, into.view_range(from, from + got))?
+        into.len += got
+        feed(mut line.check[0], into.chunks[last].view_range(from, from + got))?
     }
     call.body_done()
 }
@@ -221,28 +383,40 @@ priv fn read_preamble(server: Server, mut call: serve.Call, mut waiter: serve.Wa
 }
 
 /// Stores the NAR under `key` while checking it, and answers its stored size. `start` is what arrived
-/// with the preamble. Nothing is committed unless the check passes.
-priv fn store_nar(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, key: str, start: [u8], mut nar: Check) -> u64
+/// with the preamble, and `bound` the most compressed bytes the check lets pass. Nothing is committed
+/// unless the check passes.
+priv fn store_nar(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, key: str, start: std.bytes.Bytes, bound: u64, mut line: Line) -> u64
     needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } fails { Failure }
 {
     // One byte over the bound, so a body past it is refused instead of taken for a whole one. A small
     // NAR takes only what it can use of the budget.
-    let room = std.num.min(nar.max + 1, server.cfg.limits.part_size)
+    let room = std.num.min(bound + 1, server.cfg.limits.part_size)
     let buffer = server.budget.take(room)
-    buffer.bytes.push_bytes(start)
     let ended = try {
-        feed(mut nar, start)?
-        fill(server, mut call, mut waiter, mut buffer.bytes, room, mut nar)?
+        push_start(server, mut line, mut buffer, start)?
+        fill(server, mut call, mut waiter, mut buffer, room, mut line)?
     }
-    if ended == .Ok(false) { return store_multipart(server, mut call, mut waiter, key, move buffer, mut nar)? }
+    if ended == .Ok(false) { return store_multipart(server, mut call, mut waiter, key, move buffer, mut line)? }
+    let size = buffer.len
     let stored = try {
         let _ = ended?
-        finish(mut nar)?
-        server.storage.put(key, buffer.bytes) catch { e => fail Failure.Storage { why: e.msg } }
+        settle(server, mut line)
+        finish(mut line.check[0])?
+        server.storage.put(key, buffer.chunks) catch { e => fail Failure.Storage { why: e.msg } }
     }
     server.budget.give(move buffer)
     stored?
-    nar.compressed
+    size
+}
+
+/// Puts what arrived with the preamble in front of the body. One read brought it, so it fits a chunk.
+priv fn push_start(server: Server, mut line: Line, mut into: Buffer, start: std.bytes.Bytes) fails { Failure } {
+    let chunk = server.budget.chunk()
+    chunk.push_bytes(start)
+    if line.lane is .Some(i) { return hand_over(server, mut line, i, chunk) }
+    into.len = chunk.len()
+    into.chunks.push(chunk)
+    feed(mut line.check[0], start)?
 }
 
 /// An open multipart upload and its parts under way.
@@ -286,30 +460,36 @@ priv fn Multipart.collect(mut m: Multipart) needs { std.sys.Clock } {
     }
 }
 
-/// Reads and sends the rest of the parts; `first` is full. A part is never buffered before it may be
+/// Reads and sends the rest of the parts, and answers the size of them all; `first` is full. A part is never buffered before it may be
 /// sent, so one NAR holds at most `max_parts_in_flight` of them.
-priv fn send_all(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, mut m: Multipart, move first: Buffer, mut nar: Check)
+priv fn send_all(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, mut m: Multipart, move first: Buffer, mut line: Line) -> u64
     needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure }
 {
+    let size = first.len
     m.send(server, move first)
     let ended = false
     while !ended {
         while m.in_flight >= server.cfg.limits.max_parts_in_flight { m.collect() }
         if m.fault is .Some(why) { fail Failure.Storage { why: why.clone() } }
         let buffer = server.budget.take(server.cfg.limits.part_size)
-        let filled = try fill(server, mut call, mut waiter, mut buffer.bytes, server.cfg.limits.part_size, mut nar)
+        let filled = try fill(server, mut call, mut waiter, mut buffer, server.cfg.limits.part_size, mut line)
+        size += buffer.len
         let checked = try {
             ended = filled?
-            if ended { finish(mut nar)? }
+            if ended {
+                settle(server, mut line)
+                finish(mut line.check[0])?
+            }
         }
-        if checked is .Ok(_) && !buffer.bytes.is_empty() { m.send(server, move buffer) } else { server.budget.give(move buffer) }
+        if checked is .Ok(_) && buffer.len > 0 { m.send(server, move buffer) } else { server.budget.give(move buffer) }
         checked?
     }
     while m.in_flight > 0 { m.collect() }
     if m.fault is .Some(why) { fail Failure.Storage { why: why.clone() } }
+    size
 }
 
-priv fn store_multipart(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, key: str, move first: Buffer, mut nar: Check) -> u64
+priv fn store_multipart(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, key: str, move first: Buffer, mut line: Line) -> u64
     needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } fails { Failure }
 {
     let upload_id = server.storage.create_multipart(key) catch {
@@ -321,8 +501,9 @@ priv fn store_multipart(server: Server, mut call: serve.Call, mut waiter: serve.
     let done: std.sync.Channel<Sent> = std.sync.Channel.unbounded()
     let m = Multipart { key: key.clone(), upload_id, back: done.sink(), done }
     let stored = try {
-        send_all(server, mut call, mut waiter, mut m, move first, mut nar)?
+        let size = send_all(server, mut call, mut waiter, mut m, move first, mut line)?
         server.storage.complete_multipart(key, m.upload_id, m.etags) catch { e => fail Failure.Storage { why: e.msg } }
+        size
     }
     if stored is .Err(_) {
         // Parts already sent finish first: one landing after the abort would bring back what it freed.
@@ -335,5 +516,4 @@ priv fn store_multipart(server: Server, mut call: serve.Call, mut waiter: serve.
     back.release()
     done.release()
     stored?
-    nar.compressed
 }

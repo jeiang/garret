@@ -18,16 +18,21 @@ pub struct Server {
     slots: std.sync.Semaphore
     budget: Budget
     parts: std.sync.Channel<Part>
+    lanes: Vec<Lane>
+    /// The lanes no upload is using.
+    free_lanes: std.sync.Channel<u64>
     /// Held for a whole eviction pass: each counts down from its own reading of the usage.
     gc_pass: std.sync.Semaphore
 }
 
 /// Uploads that can run at once whatever the config allows, because each holds a thread and the
-/// runtime has 64.
-priv const MAX_UPLOADS: u64 = 32
+/// runtime starts at most 256.
+priv const MAX_UPLOADS: u64 = 192
 /// Workers beyond the upload slots, so other requests are answered while every slot is taken.
 priv const SPARE_WORKERS: u64 = 4
 priv const MAX_SENDERS: u64 = 16
+/// Threads here count things a few times per request, so sharing a shard costs nothing.
+priv const METRIC_SHARDS: u64 = 8
 /// How long a stopping Pusher waits for uploads, and then for aborting those that outlived it.
 /// Together they stay under systemd's 90 s.
 priv const DRAIN_NS: u64 = 60_000_000_000
@@ -284,8 +289,11 @@ priv fn store_object(server: Server, mut call: serve.Call, mut waiter: serve.Wai
     let start = std.bytes.Bytes.new()
     let preamble = read_preamble(server, mut call, mut waiter, mut start)?
     let object = claimed_object(hash, preamble, server.cfg.store_dir, subject)?
-    let check = new_check(object.nar_hash, object.nar_size.to_u64())
-    let size = store_nar(server, mut call, mut waiter, garret.blob_key(hash), start, mut check)?
+    let line = open_line(server, new_check(server.budget, object.nar_hash, object.nar_size.to_u64()))
+    let stored = try store_nar(server, mut call, mut waiter, garret.blob_key(hash), start, max_compressed(object.nar_size.to_u64()), mut line)
+    settle(server, mut line)
+    if move (try line.check.pop()) is .Ok(check) { server.budget.keep(move check) }
+    let size = stored?
     object.file_size = size.to_i64()
     object.sigs = narinfo.sign(object, server.cfg.store_dir, server.keys)
     let writing = std.sys.Clock.now()
@@ -341,8 +349,15 @@ priv fn start() needs { std.sys.Host, std.sys.Unix, std.os.Libc, garret.Sys, sql
     db.migrate(conn)?
     if (try conn.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(e) { std.Log.warn("startup WAL checkpoint failed: ${e.msg}") }
     let storage = s3.Storage.new(cfg.s3, bucket)?
+    // One processor has nothing to gain from a second thread.
+    let lanes = Vec.new_linear<Lane>()
+    let free_lanes: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    for i in 0..std.num.min(std.tasks.Tasks.width() / 2, MAX_LANES) {
+        lanes.push_linear(Lane.new())
+        let _ = free_lanes.send(i)
+    }
     let server = Server {
-        verifier: oidc.Verifier.new(cfg.oidc), cfg, keys, storage, flights: inflight.InFlight.new(), conn: conn.clone(), db_gate: std.sync.Semaphore.new(1),
+        lanes, free_lanes, verifier: oidc.Verifier.new(cfg.oidc), cfg, keys, storage, flights: inflight.InFlight.new(), conn: conn.clone(), db_gate: std.sync.Semaphore.new(1),
         slots: std.sync.Semaphore.new(cfg.limits.max_concurrent_uploads), budget: Budget.new(cfg.limits.max_in_flight_bytes), parts: std.sync.Channel.unbounded(), gc_pass: std.sync.Semaphore.new(1),
     }
     run(move server, serve.Doors { public, internal: .Some(internal), stop, drain_ns: DRAIN_NS }, admin)
@@ -366,7 +381,7 @@ priv fn run(move server: Server, doors: serve.Doors, admin: Option<std.os.Fd>)
     let senders = std.num.min(slots, MAX_SENDERS)
     let document = discovery(server.cfg, server.keys)
     let jobs: std.sync.Channel<serve.Job> = std.sync.Channel.unbounded()
-    provide { garret.Metrics.Live(garret.Cells.new(workers + senders + ADMINS + 3)) } {
+    provide { garret.Metrics.Live(garret.Cells.new(METRIC_SHARDS)) } {
         garret.Metrics.set(.StartTime, garret.unix_now())
         garret.Metrics.set(.UploadsLimit, limits.max_concurrent_uploads.to_i64())
         garret.Metrics.set(.BufferLimit, limits.max_in_flight_bytes.to_i64())
@@ -380,6 +395,7 @@ priv fn run(move server: Server, doors: serve.Doors, admin: Option<std.os.Fd>)
                 }
             }
             let sending = fork { std.tasks.parallel_for(senders) { _ => send_parts(server) } }
+            let checking = fork { std.tasks.parallel_for(server.lanes.len_linear()) { i => run_lane(server.lanes[i]) } }
             let ticking = fork { background(server) }
             let sweeping = fork { sweep_forever(server) }
             let commanding = fork { if admin is .Some(listener) { std.tasks.parallel_for(ADMINS) { _ => serve_admin(server, listener) } } }
@@ -391,13 +407,17 @@ priv fn run(move server: Server, doors: serve.Doors, admin: Option<std.os.Fd>)
             // `exit` does not return, but only its author knows: the compiler wants every owner closed.
             answering.join_ok()
             sending.join_ok()
+            checking.join_ok()
             ticking.join_ok()
             sweeping.join_ok()
             commanding.join_ok()
         }
         jobs.close_drain { move job => job.finish(false) }
-        let Server { verifier, storage, flights, parts, budget, .. } = move server
+        let Server { verifier, storage, flights, parts, budget, lanes, free_lanes, .. } = move server
+        Vec.drain_with(move lanes) { move lane => lane.close() }
+        free_lanes.release()
         parts.close_drain { move part => drop_part(budget, move part) }
+        budget.close()
         verifier.close()
         storage.close()
         flights.close()

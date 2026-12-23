@@ -25,13 +25,13 @@ test "signed requests match AWS's published examples" {
     // https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html
     let lifecycle = Request { op: .List, method: "GET", key: "", query: "lifecycle=" }
     let listing = Request { op: .List, method: "GET", key: "", query: "max-keys=2&prefix=J" }
-    assert request_head(example(), lifecycle, EMPTY_SHA256, 0, EXAMPLE_NOW).to_str()?.ends_with("Signature=fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543\r\n\r\n")
-    assert request_head(example(), listing, EMPTY_SHA256, 0, EXAMPLE_NOW).to_str()?.ends_with("Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7\r\n\r\n")
+    assert request_head(example(), lifecycle, sha256_of([]), 0, EXAMPLE_NOW).to_str()?.ends_with("Signature=fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543\r\n\r\n")
+    assert request_head(example(), listing, sha256_of([]), 0, EXAMPLE_NOW).to_str()?.ends_with("Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7\r\n\r\n")
 }
 
 test "a path-style bucket is named without a trailing slash" {
     let b = Bucket { prefix: "/garret/", ..example() }
-    assert request_head(b, Request { op: .List, method: "GET", key: "", query: "uploads=" }, EMPTY_SHA256, 0, EXAMPLE_NOW).to_str()?.starts_with("GET /garret?uploads= HTTP/1.1\r\n")
+    assert request_head(b, Request { op: .List, method: "GET", key: "", query: "uploads=" }, sha256_of([]), 0, EXAMPLE_NOW).to_str()?.starts_with("GET /garret?uploads= HTTP/1.1\r\n")
     assert request_head(b, Request { op: .Put, method: "PUT", key: "nar/x" }, UNSIGNED, 3, EXAMPLE_NOW).to_str()?.starts_with("PUT /garret/nar/x HTTP/1.1\r\n")
 }
 

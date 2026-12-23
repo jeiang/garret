@@ -119,10 +119,10 @@ priv fn Pool.secure(p: Pool, move fd: std.os.Fd, deadline: u64) -> http.Socket
     }
 }
 
-/// Sends one request, `head` complete with its blank line, and reads the reply. A kept connection the
+/// Sends one request, `head` complete with its blank line and the body in pieces, and reads the reply. A kept connection the
 /// server closed meanwhile shows up as a failure before any reply byte, and the request is sent again
 /// on a new connection, unless `once` says the server may never see it twice.
-pub fn Pool.send(p: Pool, head: [u8], body: [u8], head_only: bool, once: bool, max_reply: u64, deadline: u64) -> Reply
+pub fn Pool.send(p: Pool, head: [u8], body: [std.bytes.Bytes], head_only: bool, once: bool, max_reply: u64, deadline: u64) -> Reply
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
 {
     while move p.take_idle(if once { IDLE_ONCE_NS } else { IDLE_NS }) is .Some(socket) {
@@ -184,20 +184,24 @@ priv fn Pool.put_idle(p: Pool, move socket: http.Socket) needs { std.sys.Net, st
 
 /// Writes the request and reads the whole reply. `fresh` is set when the connection failed before
 /// any of the reply arrived.
-priv fn exchange(mut socket: http.Socket, head: [u8], body: [u8], head_only: bool, max_reply: u64, deadline: u64, mut fresh: bool) -> Reply
+priv fn exchange(mut socket: http.Socket, head: [u8], body: [std.bytes.Bytes], head_only: bool, max_reply: u64, deadline: u64, mut fresh: bool) -> Reply
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
 {
     let rx = std.bytes.Bytes.new()
     fresh = true
-    if body.len() < READ_BYTES {
-        rx.push_bytes(head)
-        rx.push_bytes(body)
-        write(mut socket, rx, deadline)?
-        rx.clear()
-    } else {
-        write(mut socket, head, deadline)?
-        write(mut socket, body, deadline)?
+    // A small body goes out with the head.
+    rx.push_bytes(head)
+    for piece in body {
+        if rx.len() + piece.len() > READ_BYTES {
+            if !rx.is_empty() { write(mut socket, rx, deadline)? }
+            rx.clear()
+            write(mut socket, piece, deadline)?
+        } else {
+            rx.push_bytes(piece)
+        }
     }
+    if !rx.is_empty() { write(mut socket, rx, deadline)? }
+    rx.clear()
     let scan: u64 = 0
     let parsed = loop {
         let end = std.bytes.find(rx, scan, rx.len(), b"\r\n\r\n")
@@ -272,7 +276,7 @@ pub fn get(url: str, headers: str, max_reply: u64, deadline: u64) -> Reply
     let port = if parsed.port == http.default_port(parsed.scheme) { "" } else { ":${parsed.port}" }
     let head = "GET ${parsed.target} HTTP/1.1\r\nHost: ${parsed.host}$port\r\n${headers}Connection: close\r\n\r\n"
     let pool = Pool.new(parsed)?
-    let reply = try pool.send(head, b"", false, false, max_reply, deadline)
+    let reply = try pool.send(head, [], false, false, max_reply, deadline)
     pool.close()
     reply?
 }

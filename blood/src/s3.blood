@@ -187,7 +187,6 @@ priv struct Request {
 }
 
 priv const UNSIGNED: str = "UNSIGNED-PAYLOAD"
-priv const EMPTY_SHA256: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 /// The request's head, signed. `payload` is the hex SHA-256 of the body, or [[UNSIGNED]].
 priv fn request_head(b: Bucket, r: Request, payload: str, len: u64, now: std.time.Timestamp) -> std.bytes.Bytes {
@@ -219,19 +218,20 @@ priv const MAX_REPLY: u64 = 16_777_216
 
 /// Sends one signed request, again after a failure that may pass: no reply, or a 429 or 5xx. S3
 /// forbids sending a part twice, so an `UploadPart` gets one try.
-priv fn Storage.call(s: Storage, r: Request, body: [u8]) -> client.Reply
+priv fn Storage.call(s: Storage, r: Request, body: [std.bytes.Bytes]) -> client.Reply
     needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
 {
     let started = std.sys.Clock.now()
     let once = r.op is .UploadPart
     let carries_blob = once || r.op is .Put
-    let payload = if carries_blob && !s.sign_payload { UNSIGNED } else if body.len() == 0 { EMPTY_SHA256 } else { std.enc.hex_str(std.crypto.sha256(body)) }
+    let payload = if carries_blob && !s.sign_payload { UNSIGNED } else { sha256_of(body) }
+    let len = len_of(body)
     let tries: u64 = 0
     let outcome: Result<client.Reply, client.Error> = loop {
         tries += 1
         let now = std.sys.Clock.now()
         let deadline = std.num.min(started + s.call_ns, now + s.attempt_ns)
-        let head = request_head(s.bucket, r, payload, body.len(), std.sys.Clock.wall())
+        let head = request_head(s.bucket, r, payload, len, std.sys.Clock.wall())
         let reply = try s.pool.send(head, body, false, once, MAX_REPLY, deadline)
         let passing = match reply { .Ok(got) => got.status == 429 || got.status >= 500, .Err(_) => true }
         let pause = 50_000_000 << tries
@@ -253,21 +253,36 @@ priv fn Storage.call(s: Storage, r: Request, body: [u8]) -> client.Reply
     fail Error { msg: "S3 ${r.op.name()}$what: $msg" }
 }
 
+/// A body's length in bytes.
+pub fn len_of(body: [std.bytes.Bytes]) -> u64 {
+    let len: u64 = 0
+    for piece in body { len += piece.len() }
+    len
+}
+
+priv fn sha256_of(body: [std.bytes.Bytes]) -> str {
+    let hash = std.crypto.Sha256.new()
+    for piece in body { hash.update(piece) }
+    std.enc.hex_str(hash.finish())
+}
+
 /// A body's CRC32 as `x-amz-checksum-crc32` spells it.
-priv fn crc32_of(body: [u8]) -> str {
+priv fn crc32_of(body: [std.bytes.Bytes]) -> str {
+    let crc: u32 = 0
+    for piece in body { crc = std.hash.crc32_from(crc, piece) }
     let bytes = std.bytes.Bytes.new()
-    bytes.push_u32_be(std.hash.crc32(body))
+    bytes.push_u32_be(crc)
     std.enc.base64_str(bytes, .Standard)
 }
 
 /// Stores `body` whole under `key`.
-pub fn Storage.put(s: Storage, key: str, body: [u8])
+pub fn Storage.put(s: Storage, key: str, body: [std.bytes.Bytes])
     needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
 {
     match (try s.call(Request { op: .Put, method: "PUT", key: key.clone(), crc32: .Some(crc32_of(body)) }, body)) {
         .Ok(_) => {
             garret.Metrics.add(.S3Puts, 1)
-            garret.Metrics.add(.S3Bytes, body.len())
+            garret.Metrics.add(.S3Bytes, len_of(body))
         },
         .Err(e) => {
             garret.Metrics.add(.S3PutFailures, 1)
@@ -280,7 +295,7 @@ pub fn Storage.put(s: Storage, key: str, body: [u8])
 pub fn Storage.create_multipart(s: Storage, key: str) -> str
     needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
 {
-    let reply = s.call(Request { op: .CreateMpu, method: "POST", key: key.clone(), query: "uploads=" }, b"")?
+    let reply = s.call(Request { op: .CreateMpu, method: "POST", key: key.clone(), query: "uploads=" }, [])?
     let id = element(reply.body.into_str_lossy(), "UploadId")
     if id.is_empty() { fail Error { msg: "S3 returned no upload id for $key" } }
     garret.Metrics.add(.MultipartStarted, 1)
@@ -288,7 +303,7 @@ pub fn Storage.create_multipart(s: Storage, key: str) -> str
 }
 
 /// Uploads one part and answers its ETag. Never called twice for one part.
-pub fn Storage.upload_part(s: Storage, key: str, upload_id: str, number: u64, body: [u8]) -> str
+pub fn Storage.upload_part(s: Storage, key: str, upload_id: str, number: u64, body: [std.bytes.Bytes]) -> str
     needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
 {
     let started = std.sys.Clock.now()
@@ -297,7 +312,7 @@ pub fn Storage.upload_part(s: Storage, key: str, upload_id: str, number: u64, bo
     let reply = s.call(Request { op: .UploadPart, method: "PUT", key: key.clone(), query, crc32: .Some(crc32_of(body)) }, body)?
     let .Some(etag) = reply.header("etag") else { fail Error { msg: "S3 returned no ETag for part $number of $key" } }
     garret.Metrics.add(.S3Parts, 1)
-    garret.Metrics.add(.S3Bytes, body.len())
+    garret.Metrics.add(.S3Bytes, len_of(body))
     garret.Metrics.observe(.S3Part, std.sys.Clock.now() - started)
     etag
 }
@@ -308,10 +323,11 @@ pub fn Storage.complete_multipart(s: Storage, key: str, upload_id: str, etags: [
 {
     let query = "uploadId="
     std.enc.push_percent(mut query, upload_id, .Component)
-    let body = "<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
-    for i in 0..etags.len() { body.push("<Part><PartNumber>${i + 1}</PartNumber><ETag>${escape_xml(etags[i])}</ETag></Part>") }
-    body.push("</CompleteMultipartUpload>")
-    let _ = s.call(Request { op: .CompleteMpu, method: "POST", key: key.clone(), query }, body)?
+    let body = std.bytes.Bytes.new()
+    body.push_str("<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">")
+    for i in 0..etags.len() { body.push_str("<Part><PartNumber>${i + 1}</PartNumber><ETag>${escape_xml(etags[i])}</ETag></Part>") }
+    body.push_str("</CompleteMultipartUpload>")
+    let _ = s.call(Request { op: .CompleteMpu, method: "POST", key: key.clone(), query }, [body])?
     garret.Metrics.add(.MultipartCompleted, 1)
 }
 
@@ -320,7 +336,7 @@ pub fn Storage.abort_multipart(s: Storage, key: str, upload_id: str)
 {
     let query = "uploadId="
     std.enc.push_percent(mut query, upload_id, .Component)
-    let _ = s.call(Request { op: .AbortMpu, method: "DELETE", key: key.clone(), query }, b"")?
+    let _ = s.call(Request { op: .AbortMpu, method: "DELETE", key: key.clone(), query }, [])?
 }
 
 /// Keys per `DeleteObjects`, S3's limit.
@@ -336,10 +352,12 @@ pub fn Storage.delete(s: Storage, keys: [str])
     let from: u64 = 0
     while from < keys.len() {
         let to = std.num.min(from + DELETE_BATCH, keys.len())
-        let body = "<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Quiet>true</Quiet>"
-        for i in from..to { body.push("<Object><Key>${escape_xml(keys[i])}</Key></Object>") }
-        body.push("</Delete>")
-        let reply = s.call(Request { op: .Delete, method: "POST", key: "", query: "delete=", crc32: .Some(crc32_of(body)) }, body)?
+        let body = std.bytes.Bytes.new()
+        body.push_str("<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Quiet>true</Quiet>")
+        for i in from..to { body.push_str("<Object><Key>${escape_xml(keys[i])}</Key></Object>") }
+        body.push_str("</Delete>")
+        let pieces = [body]
+        let reply = s.call(Request { op: .Delete, method: "POST", key: "", query: "delete=", crc32: .Some(crc32_of(pieces)) }, pieces)?
         let stayed: u64 = 0
         for error in elements(reply.body.into_str_lossy(), "Error") {
             let code = element(error, "Code")
@@ -396,7 +414,7 @@ pub fn Lister.next_page(mut l: Lister, s: Storage) -> Option<Vec<Blob>>
         query.push("&")
     }
     query.push("list-type=2&prefix=nar%2F")
-    let xml = s.call(Request { op: .List, method: "GET", key: "", query }, b"")?.body.into_str_lossy()
+    let xml = s.call(Request { op: .List, method: "GET", key: "", query }, [])?.body.into_str_lossy()
     .Some(read_page(mut l, xml, garret.unix_now())?)
 }
 
@@ -451,7 +469,7 @@ pub fn Storage.pending(s: Storage) -> Vec<Pending>
             query.push("&")
         }
         query.push("uploads=")
-        let xml = s.call(Request { op: .List, method: "GET", key: "", query }, b"")?.body.into_str_lossy()
+        let xml = s.call(Request { op: .List, method: "GET", key: "", query }, [])?.body.into_str_lossy()
         for item in elements(xml, "Upload") {
             let .Some(hash) = hash_of(element(item, "Key")) else { continue }
             out.push(Pending { hash, upload_id: element(item, "UploadId"), age_secs: age_of(element(item, "Initiated"), now) })

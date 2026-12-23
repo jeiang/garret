@@ -177,7 +177,7 @@ priv fn evict(server: Server, low: i64) -> Pass
     pass
 }
 
-/// Runs GC on its schedule and keeps the issuers' keys fresh.
+/// Runs GC on its schedule, keeps the issuers' keys fresh, and gives memory back between bursts.
 priv fn background(server: Server)
     needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.Log }
 {
@@ -194,6 +194,7 @@ priv fn background(server: Server)
         }
         std.sys.Clock.sleep(std.time.nanos(pause))
         server.verifier.maintain()
+        if server.flights.uploads() == 0 { server.budget.trim() }
     }
 }
 
