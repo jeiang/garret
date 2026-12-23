@@ -58,9 +58,9 @@ pub fn Deletion.release(move d: Deletion, server: Server) {
 /// Deletes the queued Blobs, then releases the claims whether or not that worked: a Blob that stayed
 /// is an orphan for the sweep.
 pub fn Deletion.finish(move d: Deletion, server: Server)
-    needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } fails { Error }
+    needs { garret.Metrics, s3.Blobs, std.sys.Clock, std.Log } fails { Error }
 {
-    let deleted = try server.storage.delete(d.keys)
+    let deleted = try s3.Blobs.delete(d.keys)
     d.release(server)
     if deleted is .Err(e) { fail Error { msg: e.msg } }
 }
@@ -78,7 +78,7 @@ priv struct Pass {
 /// One tick of the schedule: a counter check, and a pass once usage is past the high watermark. A
 /// tick that finds nothing to evict succeeded too: the timestamp says GC is alive.
 priv fn gc_tick(server: Server, gc: config.Gc)
-    needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } fails { Error }
+    needs { sqlite.C, garret.Metrics, s3.Blobs, std.sys.Clock, std.Log } fails { Error }
 {
     let usage = with_db(server) { conn => db.total_bytes(conn)? } catch {
         e => {
@@ -99,7 +99,7 @@ priv fn gc_tick(server: Server, gc: config.Gc)
 
 /// One eviction pass. A second one waits for the first and starts from the usage it left.
 priv fn gc_run(server: Server, gc: config.Gc) -> Pass
-    needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } fails { Error }
+    needs { sqlite.C, garret.Metrics, s3.Blobs, std.sys.Clock, std.Log } fails { Error }
 {
     let pass = server.gc_pass.with_permit(1) { try evict(server, gc.low()) }
     match pass {
@@ -113,7 +113,7 @@ priv fn gc_run(server: Server, gc: config.Gc) -> Pass
 
 /// Evicts until usage reaches `low` or nothing may go. Every root that stays keeps its whole closure.
 priv fn evict(server: Server, low: i64) -> Pass
-    needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } fails { Error }
+    needs { sqlite.C, garret.Metrics, s3.Blobs, std.sys.Clock, std.Log } fails { Error }
 {
     let started = std.sys.Clock.now()
     let pass = Pass {}
@@ -179,7 +179,7 @@ priv fn evict(server: Server, low: i64) -> Pass
 
 /// Runs GC on its schedule, keeps the issuers' keys fresh, and gives memory back between bursts.
 priv fn background(server: Server)
-    needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.Log }
+    needs { sqlite.C, garret.Metrics, s3.Blobs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.Log }
 {
     let due = std.sys.Clock.now()
     while true {
@@ -226,11 +226,11 @@ priv fn Rows.next(mut rows: Rows, server: Server, through: Option<str>) -> Optio
 /// Walks the bucket and the rows together, calling `each` with every Blob, every row, or a Blob and
 /// its row. Neither side is ever held whole.
 priv fn walk(server: Server, each: (Option<s3.Blob>, Option<db.Brief>) -> () from { each })
-    needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
+    needs { sqlite.C, garret.Metrics, s3.Blobs, std.sys.Clock } fails { Error }
 {
     let lister = s3.Lister.new()
     let rows = Rows {}
-    while (lister.next_page(server.storage) catch { e => fail Error { msg: e.msg } }) is .Some(page) {
+    while (s3.Blobs.next_page(mut lister) catch { e => fail Error { msg: e.msg } }) is .Some(page) {
         for blob in page {
             let own: Option<db.Brief> = .None
             while rows.next(server, .Some(blob.hash.clone()))? is .Some(row) {
@@ -253,7 +253,7 @@ priv fn is_orphan(server: Server, blob: s3.Blob) -> bool {
 }
 
 /// The Orphan Sweep: deletes Blobs with no row and aborts abandoned multipart uploads.
-priv fn sweep(server: Server) needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } fails { Error } {
+priv fn sweep(server: Server) needs { sqlite.C, garret.Metrics, s3.Blobs, std.sys.Clock, std.Log } fails { Error } {
     // Before orphans are claimed, because this skips claimed paths.
     let aborted = abort_stale(server, server.cfg.orphan_grace_secs.to_i64(), true) catch { e => fail Error { msg: e.msg } }
     let found: Vec<str> = []
@@ -292,19 +292,19 @@ priv fn sweep(server: Server) needs { sqlite.C, garret.Metrics, std.sys.Net, std
 /// Aborts multipart uploads older than `grace_secs`, except, with `spare_live`, those an upload here
 /// owns. Answers how many.
 priv fn abort_stale(server: Server, grace_secs: i64, spare_live: bool) -> u64
-    needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { s3.Error }
+    needs { garret.Metrics, s3.Blobs, std.sys.Clock } fails { s3.Error }
 {
     let count: u64 = 0
-    for p in server.storage.pending()? {
+    for p in s3.Blobs.pending()? {
         if p.age_secs < grace_secs || spare_live && server.flights.contains(p.hash) { continue }
-        server.storage.abort_multipart(garret.blob_key(p.hash), p.upload_id)?
+        s3.Blobs.abort_multipart(garret.blob_key(p.hash), p.upload_id)?
         count += 1
     }
     count
 }
 
 /// Sweeps at startup and then weekly; after a failure, again soon.
-priv fn sweep_forever(server: Server) needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } {
+priv fn sweep_forever(server: Server) needs { sqlite.C, garret.Metrics, s3.Blobs, std.sys.Clock, std.Log } {
     while true {
         let swept = try sweep(server)
         if swept is .Err(e) {

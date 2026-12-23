@@ -9,7 +9,6 @@ pub struct Server {
     cfg: config.Pusher
     keys: Vec<narinfo.Key>
     verifier: oidc.Verifier
-    storage: s3.Storage
     flights: inflight.InFlight
     /// The connection every write goes through, used while holding `db_gate`.
     conn: sqlite.Db
@@ -23,6 +22,32 @@ pub struct Server {
     free_lanes: std.sync.Channel<u64>
     /// Held for a whole eviction pass: each counts down from its own reading of the usage.
     gc_pass: std.sync.Semaphore
+}
+
+/// A Pusher with nothing under way. `lanes` is how many threads will check NARs for it.
+priv fn new_server(cfg: config.Pusher, keys: Vec<narinfo.Key>, conn: sqlite.Db, lanes: u64) -> Server {
+    let made = Vec.new_linear<Lane>()
+    let free_lanes: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    for i in 0..lanes {
+        made.push_linear(Lane.new())
+        let _ = free_lanes.send(i)
+    }
+    Server {
+        cfg: cfg.clone(), keys: keys.clone(), verifier: oidc.Verifier.new(cfg.oidc), flights: inflight.InFlight.new(),
+        conn: conn.clone(), db_gate: std.sync.Semaphore.new(1), gc_pass: std.sync.Semaphore.new(1),
+        slots: std.sync.Semaphore.new(cfg.limits.max_concurrent_uploads), budget: Budget.new(cfg.limits.max_in_flight_bytes),
+        parts: std.sync.Channel.unbounded(), lanes: made, free_lanes,
+    }
+}
+
+pub fn Server.close(move s: Server) needs { garret.Metrics } {
+    let Server { verifier, flights, parts, budget, lanes, free_lanes, .. } = move s
+    parts.close_drain { move part => drop_part(budget, move part) }
+    Vec.drain_with(move lanes) { move lane => lane.close() }
+    free_lanes.release()
+    budget.close()
+    verifier.close()
+    flights.close()
 }
 
 /// Uploads that can run at once whatever the config allows, because each holds a thread and the
@@ -110,7 +135,7 @@ priv fn respond(document: str, rx: [u8], head: http.RequestHead, internal: bool,
 
 /// Answers a handed-off request: a Negotiation or an upload.
 priv fn answer(server: Server, mut call: serve.Call, mut waiter: serve.Waiter)
-    needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.Log }
+    needs { sqlite.C, garret.Metrics, s3.Blobs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.Log }
 {
     let started = std.sys.Clock.now()
     garret.Metrics.shift(.RequestsInFlight, 1)
@@ -200,7 +225,7 @@ priv fn send_quiescing(mut call: serve.Call) -> u16 needs { garret.Metrics, std.
 /// One upload. Everything that can turn it away without the body comes first, so a client that sent
 /// `Expect: 100-continue` never sends it.
 priv fn upload(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, hash: str, subject: str) -> u16
-    needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log }
+    needs { sqlite.C, garret.Metrics, s3.Blobs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log }
 {
     if server.flights.is_quiescing() { return send_quiescing(mut call) }
     // It becomes the database key and the S3 key.
@@ -245,7 +270,7 @@ priv fn upload(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, h
 
 /// Stores the Object a claim is held for, and answers.
 priv fn store_claimed(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, hash: str, subject: str) -> u16
-    needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log }
+    needs { sqlite.C, garret.Metrics, s3.Blobs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log }
 {
     // The row may have landed between the first look and the claim.
     let held = with_db(server) { conn => db.exists(conn, hash)? } catch { e => return send_internal(mut call, "looking up $hash: ${e.msg}", false) }
@@ -284,7 +309,7 @@ priv fn store_claimed(server: Server, mut call: serve.Call, mut waiter: serve.Wa
 
 /// Checks, stores and signs one NAR, then writes its row: the Blob is there before the row is.
 priv fn store_object(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, hash: str, subject: str) -> u64
-    needs { sqlite.C, garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } fails { Failure }
+    needs { sqlite.C, garret.Metrics, s3.Blobs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } fails { Failure }
 {
     let start = std.bytes.Bytes.new()
     let preamble = read_preamble(server, mut call, mut waiter, mut start)?
@@ -304,7 +329,7 @@ priv fn store_object(server: Server, mut call: serve.Call, mut waiter: serve.Wai
 
 /// Aborts the multipart uploads of whatever is still uploading at the end of the drain, so a restart
 /// leaks no parts. The threads cut off may open one more meanwhile, so it lists until none is left.
-priv fn abort_the_rest(server: Server) needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } {
+priv fn abort_the_rest(server: Server) needs { garret.Metrics, s3.Blobs, std.sys.Clock, std.Log } {
     std.Log.warn("uploads still in flight after ${DRAIN_NS / 1_000_000_000}s: aborting their multiparts")
     let until = std.sys.Clock.now() + ABORT_NS
     while std.sys.Clock.now() < until {
@@ -350,17 +375,8 @@ priv fn start() needs { std.sys.Host, std.sys.Unix, std.os.Libc, garret.Sys, sql
     if (try conn.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(e) { std.Log.warn("startup WAL checkpoint failed: ${e.msg}") }
     let storage = s3.Storage.new(cfg.s3, bucket)?
     // One processor has nothing to gain from a second thread.
-    let lanes = Vec.new_linear<Lane>()
-    let free_lanes: std.sync.Channel<u64> = std.sync.Channel.unbounded()
-    for i in 0..std.num.min(std.tasks.Tasks.width() / 2, MAX_LANES) {
-        lanes.push_linear(Lane.new())
-        let _ = free_lanes.send(i)
-    }
-    let server = Server {
-        lanes, free_lanes, verifier: oidc.Verifier.new(cfg.oidc), cfg, keys, storage, flights: inflight.InFlight.new(), conn: conn.clone(), db_gate: std.sync.Semaphore.new(1),
-        slots: std.sync.Semaphore.new(cfg.limits.max_concurrent_uploads), budget: Budget.new(cfg.limits.max_in_flight_bytes), parts: std.sync.Channel.unbounded(), gc_pass: std.sync.Semaphore.new(1),
-    }
-    run(move server, serve.Doors { public, internal: .Some(internal), stop, drain_ns: DRAIN_NS }, admin)
+    let server = new_server(cfg, keys, conn, std.num.min(std.tasks.Tasks.width() / 2, MAX_LANES))
+    run(move server, move storage, serve.Doors { public, internal: .Some(internal), stop, drain_ns: DRAIN_NS }, admin)
 }
 
 priv fn read_key(file: str) -> narinfo.Key needs { std.sys.Fs } fails { config.Error } {
@@ -372,7 +388,7 @@ priv fn read_key(file: str) -> narinfo.Key needs { std.sys.Fs } fails { config.E
 }
 
 /// Serves until the stop signal, drains, and ends the process.
-priv fn run(move server: Server, doors: serve.Doors, admin: Option<std.os.Fd>)
+priv fn run(move server: Server, move storage: s3.Storage, doors: serve.Doors, admin: Option<std.os.Fd>)
     needs { sqlite.C, garret.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, std.Log }
 {
     let limits = server.cfg.limits
@@ -387,40 +403,35 @@ priv fn run(move server: Server, doors: serve.Doors, admin: Option<std.os.Fd>)
         garret.Metrics.set(.BufferLimit, limits.max_in_flight_bytes.to_i64())
         garret.Metrics.set(.PartSlotsLimit, slots.to_i64())
         garret.Metrics.set(.BufferBytes, 0)
-        garret.notify_ready()
-        scope {
-            let answering = fork {
-                std.tasks.parallel_for(workers) { _ =>
-                    if (try serve.work(jobs) { mut call, mut waiter => answer(server, mut call, mut waiter) }) is .Err(e) { garret.die("worker failed: $e") }
+        provide { s3.Blobs.Live(move storage) } {
+            garret.notify_ready()
+            scope {
+                let answering = fork {
+                    std.tasks.parallel_for(workers) { _ =>
+                        if (try serve.work(jobs) { mut call, mut waiter => answer(server, mut call, mut waiter) }) is .Err(e) { garret.die("worker failed: $e") }
+                    }
                 }
+                let sending = fork { std.tasks.parallel_for(senders) { _ => send_parts(server) } }
+                let checking = fork { std.tasks.parallel_for(server.lanes.len_linear()) { i => run_lane(server.lanes[i]) } }
+                let ticking = fork { background(server) }
+                let sweeping = fork { sweep_forever(server) }
+                let commanding = fork { if admin is .Some(listener) { std.tasks.parallel_for(ADMINS) { _ => serve_admin(server, listener) } } }
+                let served = try serve.run(doors, jobs) { rx, head, internal, mut reply => respond(document, rx, head, internal, mut reply) }
+                if served is .Err(e) { garret.die("event loop failed: $e") }
+                if server.flights.uploads() > 0 { abort_the_rest(server) }
+                // Background passes have no end to wait for, and SQLite survives being cut off.
+                garret.Sys.exit(0)
+                // `exit` does not return, but only its author knows: the compiler wants every owner closed.
+                answering.join_ok()
+                sending.join_ok()
+                checking.join_ok()
+                ticking.join_ok()
+                sweeping.join_ok()
+                commanding.join_ok()
             }
-            let sending = fork { std.tasks.parallel_for(senders) { _ => send_parts(server) } }
-            let checking = fork { std.tasks.parallel_for(server.lanes.len_linear()) { i => run_lane(server.lanes[i]) } }
-            let ticking = fork { background(server) }
-            let sweeping = fork { sweep_forever(server) }
-            let commanding = fork { if admin is .Some(listener) { std.tasks.parallel_for(ADMINS) { _ => serve_admin(server, listener) } } }
-            let served = try serve.run(doors, jobs) { rx, head, internal, mut reply => respond(document, rx, head, internal, mut reply) }
-            if served is .Err(e) { garret.die("event loop failed: $e") }
-            if server.flights.uploads() > 0 { abort_the_rest(server) }
-            // Background passes have no end to wait for, and SQLite survives being cut off.
-            garret.Sys.exit(0)
-            // `exit` does not return, but only its author knows: the compiler wants every owner closed.
-            answering.join_ok()
-            sending.join_ok()
-            checking.join_ok()
-            ticking.join_ok()
-            sweeping.join_ok()
-            commanding.join_ok()
         }
         jobs.close_drain { move job => job.finish(false) }
-        let Server { verifier, storage, flights, parts, budget, lanes, free_lanes, .. } = move server
-        Vec.drain_with(move lanes) { move lane => lane.close() }
-        free_lanes.release()
-        parts.close_drain { move part => drop_part(budget, move part) }
-        budget.close()
-        verifier.close()
-        storage.close()
-        flights.close()
+        server.close()
     }
 }
 

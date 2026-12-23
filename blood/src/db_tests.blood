@@ -30,7 +30,8 @@ priv fn evictable_letters(db: sqlite.Db, now: i64) -> str needs { sqlite.C } fai
     out.into_str_lossy()
 }
 
-priv fn letters(rows: [Brief]) -> str {
+/// The first letters of the rows' hashes.
+pub fn letters(rows: [Brief]) -> str {
     let out = std.bytes.Bytes.new()
     for r in rows { out.push_str(r.hash[..1]) }
     out.into_str_lossy()

@@ -1,0 +1,80 @@
+namespace s3
+
+/// A bucket in memory. Blobs are named by hash.
+pub struct Held {
+    pub blobs: Map<str, Blob> = Map.new()
+    pub pending: Vec<Pending> = []
+    /// Blobs per listing page.
+    pub page: u64 = 1000
+    /// Every change asked for, in order.
+    pub calls: Vec<str> = []
+    /// Deletes fail, and leave everything as it was.
+    pub broken: bool = false
+}
+
+pub fn Held.put(mut h: Held, hash: str, age_secs: i64, size: i64) { h.blobs.insert(hash.clone(), Blob { hash: hash.clone(), age_secs, size }) }
+
+priv fn page_of(h: Held, mut at: Lister) -> Option<Vec<Blob>> {
+    if at.done { return .None }
+    let names = h.blobs.keys()
+    names.sort()
+    let out: Vec<Blob> = []
+    for name in names {
+        if name <= at.last_key { continue }
+        if out.len() == h.page { return .Some(out) }
+        if h.blobs.lookup(name) is .Some(blob) { out.push(blob) }
+        at.last_key = name.clone()
+    }
+    at.done = true
+    .Some(out)
+}
+
+pub layer Blobs.Fake(move held: std.sync.Shared<Mutex<Held>>): Blobs {
+    fn put(key: str, body: [std.bytes.Bytes]) fails { Error } {
+        held.with_mutex { mut h =>
+            h.calls.push("put $key ${len_of(body)}")
+            h.put(hash_of(key) ?? key, 0, len_of(body).to_i64())
+        }
+    }
+    fn create_multipart(key: str) -> str fails { Error } {
+        held.with_mutex { mut h => h.calls.push("create $key") }
+        "id"
+    }
+    fn upload_part(_key: str, _upload_id: str, number: u64, body: [std.bytes.Bytes]) -> str fails { Error } {
+        held.with_mutex { mut h => h.calls.push("part $number ${len_of(body)}") }
+        "tag$number"
+    }
+    fn complete_multipart(key: str, _upload_id: str, etags: [str]) fails { Error } {
+        held.with_mutex { mut h => h.calls.push("complete $key ${std.text.join(std.slice.to_vec(etags), ",")}") }
+    }
+    fn abort_multipart(key: str, upload_id: str) fails { Error } {
+        held.with_mutex { mut h => h.calls.push("abort $key $upload_id") }
+    }
+    fn delete(keys: [str]) fails { Error } {
+        let broken = held.with_mutex { mut h =>
+            for key in keys {
+                h.calls.push("delete $key")
+                if !h.broken { let _ = h.blobs.remove(hash_of(key) ?? key) }
+            }
+            h.broken
+        }
+        if broken { fail Error { msg: "deletes are broken" } }
+    }
+    fn next_page(mut at: Lister) -> Option<Vec<Blob>> fails { Error } { held.with_mutex { mut h => page_of(h, mut at) } }
+    fn pending() -> Vec<Pending> fails { Error } { held.with_mutex { mut h => h.pending.clone() } }
+}
+
+/// A bucket whose deletes say they began on `entered` and wait for `leave`.
+pub layer Blobs.Paused(move entered: std.sync.Shared<std.sync.Semaphore>, move leave: std.sync.Shared<std.sync.Semaphore>): Blobs {
+    fn put(_key: str, _body: [std.bytes.Bytes]) fails { Error } { fail Error { msg: "unused" } }
+    fn create_multipart(_key: str) -> str fails { Error } { fail Error { msg: "unused" } }
+    fn upload_part(_key: str, _upload_id: str, _number: u64, _body: [std.bytes.Bytes]) -> str fails { Error } { fail Error { msg: "unused" } }
+    fn complete_multipart(_key: str, _upload_id: str, _etags: [str]) fails { Error } { fail Error { msg: "unused" } }
+    fn abort_multipart(_key: str, _upload_id: str) fails { Error } { fail Error { msg: "unused" } }
+    fn delete(_keys: [str]) fails { Error } {
+        entered.with { s => s.release(1) }
+        leave.with { s => s.acquire(1) }
+    }
+    fn next_page(mut _at: Lister) -> Option<Vec<Blob>> fails { Error } { .None }
+    fn pending() -> Vec<Pending> fails { Error } { [] }
+}

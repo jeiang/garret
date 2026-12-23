@@ -1,0 +1,244 @@
+namespace pusher
+
+priv const TOML: str = """
+db_path = "unused"
+signing_key_files = ["unused"]
+[s3]
+bucket = "b"
+[[oidc]]
+issuer = "https://i.example"
+audience = "garret"
+[gc]
+quota_bytes = 100
+high_watermark = 0.5
+low_watermark = 0.2
+"""
+
+/// The moment these tests run at.
+pub const NOW: i64 = 10_000_000
+
+/// A clock that always shows [[NOW]].
+pub layer Fixed: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn sleep(_d: std.time.Duration) {}
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: NOW * 1_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+}
+
+/// A Pusher with an empty database and an empty bucket, which no thread serves.
+pub linear struct Rig {
+    server: Server
+    bucket: std.sync.Shared<Mutex<s3.Held>>
+}
+
+pub fn Rig.new() -> Rig needs { sqlite.C } fails { config.Error, sqlite.Error } {
+    let cfg = config.parse_pusher(TOML)?
+    let conn = db.connect(":memory:", true)?
+    db.migrate(conn)?
+    Rig { server: new_server(cfg, [], conn, 0), bucket: std.sync.Shared.new_mutex(s3.Held {}) }
+}
+
+pub fn Rig.close(move t: Rig) needs { sqlite.C, garret.Metrics } {
+    let Rig { server, bucket } = move t
+    let conn = server.conn.clone()
+    server.close()
+    conn.close()
+    bucket.release_mutex()
+}
+
+/// Stores the Object `c` at `at`, 5 bytes, referring to `refs`, and its Blob.
+priv fn put(t: Rig, c: str, refs: [str], at: i64) needs { sqlite.C } fails { sqlite.Error } {
+    db.insert_object(t.server.conn, db.fixture(c, refs), at)?
+    t.bucket.with_mutex { mut h => h.put(db.h(c), NOW - at, 5) }
+}
+
+/// The letters of the Objects the database holds, and of the Blobs the bucket does.
+priv fn rows(t: Rig) -> str needs { sqlite.C } fails { sqlite.Error } { db.letters(db.objects_after(t.server.conn, "")?) }
+priv fn blobs(t: Rig) -> str {
+    let names = t.bucket.with_mutex { mut h => h.blobs.keys() }
+    names.sort()
+    let out = ""
+    for name in names { out.push(name[..1]) }
+    out
+}
+
+/// Whether `hash` is claimed, by what.
+priv fn holder(t: Rig, hash: str) -> str {
+    match move (try t.server.flights.claim(hash)) {
+        .Ok(claim) => {
+            t.server.flights.release(move claim)
+            ""
+        },
+        .Err(.Uploading) => "upload",
+        .Err(.Deleting) => "delete",
+        .Err(.Quiescing) => "quiesce",
+    }
+}
+
+priv const DAY: i64 = 86400
+
+test "a pass evicts roots least recently used first, down to the low watermark" {
+    provide { sqlite.C, garret.Metrics.Null, std.Log.Null, Fixed } {
+        let t = Rig.new()?
+        defer t.close()
+        // a refers to b, the oldest; the rest are loose. 30 bytes in all.
+        put(t, "a", ["b"], NOW - 9 * DAY)?
+        put(t, "b", [], NOW - 10 * DAY)?
+        put(t, "c", [], NOW - 8 * DAY)?
+        for c in ["d", "f", "g"] { put(t, c, [], NOW - 5 * DAY)? }
+        provide { s3.Blobs.Fake(t.bucket.share()) } {
+            let pass = evict(t.server, 20)?
+            assert pass.evicted == 2 && pass.bytes_freed == 10 && !pass.exhausted
+        }
+        // b was still referenced when a went; c was next in line.
+        assert rows(t)? == "bdfg" && blobs(t) == "bdfg"
+        assert holder(t, db.h("a")) == ""
+    }
+}
+
+test "a pass keeps what is inside its push grace and says it is stuck" {
+    provide { sqlite.C, garret.Metrics.Null, std.Log.Null, Fixed } {
+        let t = Rig.new()?
+        defer t.close()
+        put(t, "a", [], NOW - 9 * DAY)?
+        put(t, "b", [], NOW - 9 * DAY)?
+        assert db.missing(t.server.conn, [db.h("a")], .Some(NOW))?.is_empty()
+        provide { s3.Blobs.Fake(t.bucket.share()) } {
+            let pass = evict(t.server, 0)?
+            assert pass.evicted == 1 && pass.exhausted
+        }
+        assert rows(t)? == "a" && blobs(t) == "a"
+    }
+}
+
+test "a pass skips claimed paths and stops when only those are left" {
+    provide { sqlite.C, garret.Metrics.Null, std.Log.Null, Fixed } {
+        let t = Rig.new()?
+        defer t.close()
+        put(t, "a", [], NOW - 9 * DAY)?
+        put(t, "b", [], NOW - 9 * DAY)?
+        let claim = try t.server.flights.claim_delete(db.h("a"))
+        provide { s3.Blobs.Fake(t.bucket.share()) } {
+            let pass = try evict(t.server, 0)
+            assert pass is .Ok(p) && p.evicted == 1 && !p.exhausted
+        }
+        if move claim is .Ok(c) { t.server.flights.release(move c) }
+        assert rows(t)? == "a" && blobs(t) == "a"
+    }
+}
+
+test "a failed blob delete leaves an orphan and no claim" {
+    provide { sqlite.C, garret.Metrics.Null, std.Log.Null, Fixed } {
+        let t = Rig.new()?
+        defer t.close()
+        put(t, "a", [], NOW - 9 * DAY)?
+        t.bucket.with_mutex { mut h => h.broken = true }
+        provide { s3.Blobs.Fake(t.bucket.share()) } { assert (try evict(t.server, 0)) is .Err(_) }
+        assert rows(t)? == "" && blobs(t) == "a" && holder(t, db.h("a")) == ""
+    }
+}
+
+test "a path stays claimed until its blob is gone" {
+    provide { std.sys.Host, sqlite.C, std.tasks.PoolTasks } {
+        provide { garret.Metrics.Null, std.Log.Null, Fixed } {
+            let t = Rig.new()?
+            defer t.close()
+            put(t, "a", [], NOW - 9 * DAY)?
+            let server: view Server = t.server
+            let (entered, leave) = (std.sync.Shared.new(std.sync.Semaphore.new(0)), std.sync.Shared.new(std.sync.Semaphore.new(0)))
+            let (row, claimed) = ("?", "")
+            provide { s3.Blobs.Paused(entered.share(), leave.share()) } {
+                scope {
+                    let pass = fork { let _ = try evict(server, 0) }
+                    entered.with { s => s.acquire(1) }
+                    row = rows(t) ?? "?"
+                    claimed = holder(t, db.h("a"))
+                    leave.with { s => s.release(1) }
+                    pass.join_ok()
+                }
+            }
+            entered.release()
+            leave.release()
+            // While the row was gone and the Blob was not, an upload would have lost its Blob.
+            assert row == "" && claimed == "delete" && holder(t, db.h("a")) == ""
+        }
+    }
+}
+
+test "the sweep deletes only old blobs that have no row and no claim" {
+    provide { sqlite.C, garret.Metrics.Null, std.Log.Null, Fixed } {
+        let t = Rig.new()?
+        defer t.close()
+        // Orphans a, d, z around the rows b, c, whose Blobs are older; f is young and g is claimed.
+        put(t, "b", [], NOW - 9 * DAY)?
+        put(t, "c", [], NOW - 9 * DAY)?
+        t.bucket.with_mutex { mut h =>
+            for c in ["a", "d", "g", "z"] { h.put(db.h(c), 2 * DAY, 5) }
+            h.put(db.h("f"), DAY - 1, 5)
+            h.page = 2
+            h.pending = [s3.Pending { hash: db.h("a"), upload_id: "old", age_secs: 2 * DAY }, s3.Pending { hash: db.h("g"), upload_id: "live", age_secs: 2 * DAY }, s3.Pending { hash: db.h("f"), upload_id: "new", age_secs: 5 }]
+        }
+        let claim = try t.server.flights.claim_delete(db.h("g"))
+        let swept = provide { s3.Blobs.Fake(t.bucket.share()) } { try sweep(t.server) }
+        if move claim is .Ok(c) { t.server.flights.release(move c) }
+        assert swept is .Ok(_) && rows(t)? == "bc" && blobs(t) == "bcfg"
+        let calls = t.bucket.with_mutex { mut h => h.calls.clone() }
+        assert calls[0] == "abort nar/${db.h("a")}.nar.zst old" && calls.len() == 4
+    }
+}
+
+test "the walk pairs every blob with its row across pages" {
+    provide { sqlite.C, garret.Metrics.Null, Fixed } {
+        let t = Rig.new()?
+        defer t.close()
+        // Rows a, c, d, x; Blobs b, c, x, z.
+        for c in ["a", "c", "d", "x"] { db.insert_object(t.server.conn, db.fixture(c, []), 1)? }
+        t.bucket.with_mutex { mut h =>
+            for c in ["b", "c", "x", "z"] { h.put(db.h(c), 0, 5) }
+            h.page = 1
+        }
+        let seen = ""
+        provide { s3.Blobs.Fake(t.bucket.share()) } {
+            walk(t.server) { blob, row =>
+                seen.push(match blob { .Some(b) => b.hash[..1].clone(), .None => "-" })
+                seen.push(match row { .Some(r) => r.hash[..1].clone(), .None => "-" })
+                seen.push(" ")
+            }?
+        }
+        assert seen == "-a b- cc -d xx z- "
+    }
+}
+
+/// What fsck reports about `t`, and afterwards the rows left.
+priv fn checked(t: Rig, verify_sizes: bool, repair: str) -> str needs { sqlite.C, garret.Metrics, std.sys.Clock, s3.Blobs } fails { Error } {
+    let c = std.json.Cursor.new(fsck(t.server, verify_sizes, repair)?).field("fsck") ?? fail Error { msg: "no report" }
+    let out = ""
+    for list in ["dangling", "size_mismatches"] {
+        let rest = c.field(list) ?? fail Error { msg: "no $list" }
+        while (rest.next_elem() ?? .None) is .Some(row) { out.push((row.field("store_path_hash") ?? row).as_str() ?? "?" ) }
+        out.push(";")
+    }
+    out.replace(db.h("a"), "a").replace(db.h("b"), "b").replace(db.h("c"), "c")
+}
+
+test "fsck finds rows without their blob and leaves pushes under way alone" {
+    provide { sqlite.C, garret.Metrics.Null, Fixed } {
+        let t = Rig.new()?
+        defer t.close()
+        // a lost its Blob; b's has another size; c is fine; d is young and f is being uploaded.
+        for c in ["a", "b", "c", "f"] { put(t, c, [], NOW - 2 * DAY)? }
+        put(t, "d", [], NOW - 5)?
+        t.bucket.with_mutex { mut h =>
+            for c in ["a", "d", "f"] { let _ = h.blobs.remove(db.h(c)) }
+            h.put(db.h("b"), 2 * DAY, 6)
+        }
+        let claim = try t.server.flights.claim(db.h("f"))
+        let (plain, sized, repaired) = provide { s3.Blobs.Fake(t.bucket.share()) } {
+            (try checked(t, false, "no"), try checked(t, true, "no"), try checked(t, true, "live"))
+        }
+        if move claim is .Ok(c) { t.server.flights.release(move c) }
+        assert plain == .Ok("a;;") && sized == .Ok("a;b;") && repaired == .Ok("a;b;")
+        // Only rows go: a Blob without one is the sweep's.
+        assert rows(t)? == "cdf" && blobs(t) == "bc"
+    }
+}

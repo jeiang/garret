@@ -1,0 +1,103 @@
+namespace pusher
+
+/// The admin socket's answer to `line`.
+priv fn ask(t: Rig, line: str) -> str needs { sqlite.C, garret.Metrics, std.sys.Clock, std.sys.Fs, s3.Blobs, std.Log } {
+    answer_admin(t.server, std.bytes.of_str(line)) catch { e => "failed: ${e.msg}" }
+}
+
+test "a delete reports what it did and what was never there" {
+    provide { std.sys.Fs.Empty, sqlite.C, garret.Metrics.Null, std.Log.Null, Fixed } {
+        let t = Rig.new()?
+        defer t.close()
+        put(t, "a", [], NOW)?
+        put(t, "b", [], NOW)?
+        let hashes = "[\"${db.h("a")}\",\"${db.h("z")}\",\"${db.h("a")}\"]"
+        let reply = "{\"delete\":{\"deleted\":1,\"bytes_freed\":5,\"missing\":[\"${db.h("z")}\"]}}"
+        provide { s3.Blobs.Fake(t.bucket.share()) } {
+            assert ask(t, "{\"command\":\"delete\",\"hashes\":$hashes,\"dry_run\":true}") == reply && rows(t)? == "ab"
+            assert ask(t, "{\"command\":\"delete\",\"hashes\":$hashes,\"dry_run\":false}") == reply
+        }
+        assert rows(t)? == "b" && blobs(t) == "b"
+    }
+}
+
+test "a command that meets a claimed path deletes nothing and keeps no claim" {
+    provide { std.sys.Fs.Empty, sqlite.C, garret.Metrics.Null, std.Log.Null, Fixed } {
+        let t = Rig.new()?
+        defer t.close()
+        put(t, "a", [], NOW - 9 * DAY)?
+        put(t, "b", [], NOW - 9 * DAY)?
+        let claim = try t.server.flights.claim(db.h("b"))
+        let (deleted, pruned, listed) = provide { s3.Blobs.Fake(t.bucket.share()) } { (
+            ask(t, "{\"command\":\"delete\",\"hashes\":[\"${db.h("a")}\",\"${db.h("b")}\"],\"dry_run\":false}"),
+            ask(t, "{\"command\":\"prune\",\"before\":${NOW - 2 * DAY},\"dry_run\":false}"),
+            ask(t, "{\"command\":\"prune\",\"before\":${NOW - 2 * DAY},\"dry_run\":true}"),
+        ) }
+        if move claim is .Ok(c) { t.server.flights.release(move c) }
+        let refused = "failed: ${db.h("b")} is being uploaded; nothing was deleted, retry"
+        assert deleted == refused && pruned == refused && listed.contains("\"bytes_freed\":10")
+        assert rows(t)? == "ab" && holder(t, db.h("a")) == ""
+    }
+}
+
+test "deleting by pusher takes exactly that subject's objects" {
+    provide { std.sys.Fs.Empty, sqlite.C, garret.Metrics.Null, std.Log.Null, Fixed } {
+        let t = Rig.new()?
+        defer t.close()
+        for (c, who) in [("a", "i#leaked"), ("b", "i#leaked"), ("c", "i#leaked-not")] { db.insert_object(t.server.conn, db.Object { pushed_by: .Some(who.clone()), ..db.fixture(c, []) }, NOW)? }
+        provide { s3.Blobs.Fake(t.bucket.share()) } {
+            assert ask(t, "{\"command\":\"delete-pushed-by\",\"subject\":\"i#leaked\",\"since\":null,\"dry_run\":false}") == "{\"delete-pushed-by\":{\"objects\":[\"${db.h("a")}-thing\",\"${db.h("b")}-thing\"],\"bytes_freed\":10}}"
+        }
+        assert rows(t)? == "c"
+    }
+}
+
+test "resign refuses rows whose signature does not verify" {
+    provide { std.sys.Fs.Empty, sqlite.C, garret.Metrics.Null, std.Log.Null, Fixed } {
+        let t = Rig.new()?
+        defer t.close()
+        let pair = std.enc.base64_str([9u8; 64], .Standard)
+        t.server.keys = [narinfo.Key.parse("old:$pair")?]
+        for c in ["a", "b"] {
+            let object = db.fixture(c, [])
+            object.sigs = narinfo.sign(object, "/nix/store", t.server.keys)
+            db.insert_object(t.server.conn, object, NOW)?
+        }
+        // b's metadata changes behind the Pusher's back, and a second key arrives.
+        t.server.conn.exec("UPDATE objects SET nar_size = 11 WHERE store_path_hash LIKE 'b%'")?
+        t.server.keys.push(narinfo.Key.parse("new:$pair")?)
+        provide { s3.Blobs.Fake(t.bucket.share()) } { assert ask(t, "{\"command\":\"resign\"}") == "{\"resign\":{\"resigned\":1,\"refused\":1}}" }
+        assert (db.get_object(t.server.conn, db.h("a"))? ?? db.fixture("z", [])).sigs.len() == 2
+        assert (db.get_object(t.server.conn, db.h("b"))? ?? db.fixture("z", [])).sigs.len() == 1
+    }
+}
+
+test "a backup holds rows still in the log, is private, and never overwrites" {
+    provide { std.sys.Host, sqlite.C, garret.Metrics.Null, std.Log.Null } {
+        std.test.with_temp_dir("garret") { dir =>
+            let (path, copy) = ("$dir/garret.sqlite", "$dir/copy.sqlite")
+            let conn = db.connect(path, true)?
+            db.migrate(conn)?
+            db.insert_object(conn, db.fixture("a", []), 1)?
+            assert backup(path, copy)? > 0 && std.sys.Fs.stat(copy)?.mode & 0o777 == 0o600
+            conn.close()
+            let made = db.connect(copy, false)?
+            assert db.exists(made, db.h("a"))?
+            made.close()
+            std.sys.Fs.write("$dir/precious", std.bytes.of_str("x"))?
+            assert (try backup(path, "$dir/precious")) is .Err(_) && std.sys.Fs.read_text("$dir/precious")? == "x"
+        }?
+    }
+}
+
+test "a request that makes no sense is an error, not a silent success" {
+    provide { std.sys.Fs.Empty, sqlite.C, garret.Metrics.Null, std.Log.Null, Fixed } {
+        let t = Rig.new()?
+        defer t.close()
+        provide { s3.Blobs.Fake(t.bucket.share()) } {
+            for line in ["", "{}", "{\"command\":\"rm\"}", "{\"command\":\"delete\",\"hashes\":[]}", "{\"command\":\"fsck\",\"verify_sizes\":true,\"repair\":\"maybe\"}"] { assert ask(t, line).starts_with("failed: bad request") }
+            assert ask(t, "{\"command\":\"pin\",\"name\":\"r\",\"hash\":\"${db.h("z")}\",\"expires_at\":null}").contains("nothing to pin")
+            assert ask(t, "{\"command\":\"unpin\",\"name\":\"r\"}") == "{\"unpin\":{\"removed\":false}}"
+        }
+    }
+}

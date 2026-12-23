@@ -135,9 +135,40 @@ priv fn push_hex(mut out: std.bytes.Bytes, digest: [u8]) {
 @derive(Eq, Show)
 pub struct Error { pub msg: str }
 
+/// The bucket's Blobs, as the Pusher uses them. Tests put a fake in its place.
+pub shareable service Blobs {
+    /// Stores `body` whole under `key`.
+    fn put(key: str, body: [std.bytes.Bytes]) fails { Error }
+    /// Starts a multipart upload and answers its id.
+    fn create_multipart(key: str) -> str fails { Error }
+    /// Uploads one part and answers its ETag. Never call it twice for one part: S3 may forbid it.
+    fn upload_part(key: str, upload_id: str, number: u64, body: [std.bytes.Bytes]) -> str fails { Error }
+    /// Turns the parts into the Blob. `etags[i]` is part `i + 1`'s.
+    fn complete_multipart(key: str, upload_id: str, etags: [str]) fails { Error }
+    fn abort_multipart(key: str, upload_id: str) fails { Error }
+    /// Deletes the keys. A key S3 never had is not a failure; one that stayed is, once all were tried.
+    fn delete(keys: [str]) fails { Error }
+    /// The next page of the bucket's Blobs in key order, or `.None` once all were listed.
+    fn next_page(mut at: Lister) -> Option<Vec<Blob>> fails { Error }
+    /// Every unfinished multipart upload of a Blob.
+    fn pending() -> Vec<Pending> fails { Error }
+}
+
+pub layer Blobs.Live(move s: Storage): Blobs needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } {
+    defer Storage.close(move s)
+    fn put(key: str, body: [std.bytes.Bytes]) fails { Error } { s.put(key, body)? }
+    fn create_multipart(key: str) -> str fails { Error } { s.create_multipart(key)? }
+    fn upload_part(key: str, upload_id: str, number: u64, body: [std.bytes.Bytes]) -> str fails { Error } { s.upload_part(key, upload_id, number, body)? }
+    fn complete_multipart(key: str, upload_id: str, etags: [str]) fails { Error } { s.complete_multipart(key, upload_id, etags)? }
+    fn abort_multipart(key: str, upload_id: str) fails { Error } { s.abort_multipart(key, upload_id)? }
+    fn delete(keys: [str]) fails { Error } { s.delete(keys)? }
+    fn next_page(mut at: Lister) -> Option<Vec<Blob>> fails { Error } { s.next_page(mut at)? }
+    fn pending() -> Vec<Pending> fails { Error } { s.pending()? }
+}
+
 /// One bucket's requests: signed, timed, and retried where S3 allows it.
 pub struct Storage {
-    pub bucket: Bucket
+    priv bucket: Bucket
     priv pool: client.Pool
     /// Deadline for one call with its retries, and for each attempt.
     priv call_ns: u64
@@ -275,8 +306,7 @@ priv fn crc32_of(body: [std.bytes.Bytes]) -> str {
     std.enc.base64_str(bytes, .Standard)
 }
 
-/// Stores `body` whole under `key`.
-pub fn Storage.put(s: Storage, key: str, body: [std.bytes.Bytes])
+priv fn Storage.put(s: Storage, key: str, body: [std.bytes.Bytes])
     needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
 {
     match (try s.call(Request { op: .Put, method: "PUT", key: key.clone(), crc32: .Some(crc32_of(body)) }, body)) {
@@ -291,8 +321,7 @@ pub fn Storage.put(s: Storage, key: str, body: [std.bytes.Bytes])
     }
 }
 
-/// Starts a multipart upload and answers its id.
-pub fn Storage.create_multipart(s: Storage, key: str) -> str
+priv fn Storage.create_multipart(s: Storage, key: str) -> str
     needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
 {
     let reply = s.call(Request { op: .CreateMpu, method: "POST", key: key.clone(), query: "uploads=" }, [])?
@@ -302,8 +331,7 @@ pub fn Storage.create_multipart(s: Storage, key: str) -> str
     id
 }
 
-/// Uploads one part and answers its ETag. Never called twice for one part.
-pub fn Storage.upload_part(s: Storage, key: str, upload_id: str, number: u64, body: [std.bytes.Bytes]) -> str
+priv fn Storage.upload_part(s: Storage, key: str, upload_id: str, number: u64, body: [std.bytes.Bytes]) -> str
     needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
 {
     let started = std.sys.Clock.now()
@@ -317,8 +345,7 @@ pub fn Storage.upload_part(s: Storage, key: str, upload_id: str, number: u64, bo
     etag
 }
 
-/// Turns the parts into the Blob. `etags[i]` is part `i + 1`'s.
-pub fn Storage.complete_multipart(s: Storage, key: str, upload_id: str, etags: [str])
+priv fn Storage.complete_multipart(s: Storage, key: str, upload_id: str, etags: [str])
     needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
 {
     let query = "uploadId="
@@ -331,7 +358,7 @@ pub fn Storage.complete_multipart(s: Storage, key: str, upload_id: str, etags: [
     garret.Metrics.add(.MultipartCompleted, 1)
 }
 
-pub fn Storage.abort_multipart(s: Storage, key: str, upload_id: str)
+priv fn Storage.abort_multipart(s: Storage, key: str, upload_id: str)
     needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
 {
     let query = "uploadId="
@@ -342,9 +369,8 @@ pub fn Storage.abort_multipart(s: Storage, key: str, upload_id: str)
 /// Keys per `DeleteObjects`, S3's limit.
 priv const DELETE_BATCH: u64 = 1000
 
-/// Deletes the keys. A 200 can still report keys that stayed: once every batch has been tried that
-/// fails the call, because their rows are already gone. A key S3 never had is not a failure.
-pub fn Storage.delete(s: Storage, keys: [str])
+/// A 200 can still report keys that stayed: that fails the call, because their rows are already gone.
+priv fn Storage.delete(s: Storage, keys: [str])
     needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } fails { Error }
 {
     let failed: u64 = 0
@@ -401,9 +427,9 @@ priv fn hash_of(key: str) -> Option<str> {
     .Some(key[4..key.len() - suffix.len()].clone())
 }
 
-/// The next page of Blobs, or `.None` once the bucket is listed. Whoever walks it merges it with the
-/// rows, so a listing out of order fails instead of misreading every key after it.
-pub fn Lister.next_page(mut l: Lister, s: Storage) -> Option<Vec<Blob>>
+/// Whoever walks the listing merges it with the rows, so one out of order fails instead of misreading
+/// every key after it.
+priv fn Storage.next_page(s: Storage, mut l: Lister) -> Option<Vec<Blob>>
     needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
 {
     if l.done { return .None }
@@ -452,8 +478,7 @@ pub struct Pending {
     pub age_secs: i64
 }
 
-/// Every unfinished multipart upload of a Blob.
-pub fn Storage.pending(s: Storage) -> Vec<Pending>
+priv fn Storage.pending(s: Storage) -> Vec<Pending>
     needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error }
 {
     let out: Vec<Pending> = []

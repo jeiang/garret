@@ -217,10 +217,10 @@ pub struct Sent {
 
 /// Uploads parts until the channel closes. A part's memory goes back to the budget as soon as S3 has
 /// it, whether or not its upload is waiting for that.
-priv fn send_parts(server: Server) needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } {
+priv fn send_parts(server: Server) needs { garret.Metrics, s3.Blobs } {
     while move (try server.parts.recv()) is .Ok(part) {
         let Part { key, upload_id, number, buffer, back } = move part
-        let etag = try server.storage.upload_part(key, upload_id, number, buffer.chunks)
+        let etag = try s3.Blobs.upload_part(key, upload_id, number, buffer.chunks)
         server.budget.give(move buffer)
         let _ = back.send(Sent { number, etag })
         back.release()
@@ -386,7 +386,7 @@ priv fn read_preamble(server: Server, mut call: serve.Call, mut waiter: serve.Wa
 /// with the preamble, and `bound` the most compressed bytes the check lets pass. Nothing is committed
 /// unless the check passes.
 priv fn store_nar(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, key: str, start: std.bytes.Bytes, bound: u64, mut line: Line) -> u64
-    needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } fails { Failure }
+    needs { garret.Metrics, s3.Blobs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } fails { Failure }
 {
     // One byte over the bound, so a body past it is refused instead of taken for a whole one. A small
     // NAR takes only what it can use of the budget.
@@ -402,7 +402,7 @@ priv fn store_nar(server: Server, mut call: serve.Call, mut waiter: serve.Waiter
         let _ = ended?
         settle(server, mut line)
         finish(mut line.check[0])?
-        server.storage.put(key, buffer.chunks) catch { e => fail Failure.Storage { why: e.msg } }
+        s3.Blobs.put(key, buffer.chunks) catch { e => fail Failure.Storage { why: e.msg } }
     }
     server.budget.give(move buffer)
     stored?
@@ -490,9 +490,9 @@ priv fn send_all(server: Server, mut call: serve.Call, mut waiter: serve.Waiter,
 }
 
 priv fn store_multipart(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, key: str, move first: Buffer, mut line: Line) -> u64
-    needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.Log } fails { Failure }
+    needs { garret.Metrics, s3.Blobs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } fails { Failure }
 {
-    let upload_id = server.storage.create_multipart(key) catch {
+    let upload_id = s3.Blobs.create_multipart(key) catch {
         e => {
             server.budget.give(move first)
             fail Failure.Storage { why: e.msg }
@@ -502,14 +502,14 @@ priv fn store_multipart(server: Server, mut call: serve.Call, mut waiter: serve.
     let m = Multipart { key: key.clone(), upload_id, back: done.sink(), done }
     let stored = try {
         let size = send_all(server, mut call, mut waiter, mut m, move first, mut line)?
-        server.storage.complete_multipart(key, m.upload_id, m.etags) catch { e => fail Failure.Storage { why: e.msg } }
+        s3.Blobs.complete_multipart(key, m.upload_id, m.etags) catch { e => fail Failure.Storage { why: e.msg } }
         size
     }
     if stored is .Err(_) {
         // Parts already sent finish first: one landing after the abort would bring back what it freed.
         while m.in_flight > 0 { m.collect() }
         garret.Metrics.add(.MultipartAborted, 1)
-        if (try server.storage.abort_multipart(key, m.upload_id)) is .Err(e) { std.Log.error("aborting the multipart upload also failed: ${e.msg}") }
+        if (try s3.Blobs.abort_multipart(key, m.upload_id)) is .Err(e) { std.Log.error("aborting the multipart upload also failed: ${e.msg}") }
     }
     garret.Metrics.add(.PartWaitMs, m.waited_ns / 1_000_000)
     let Multipart { done, back, .. } = move m
