@@ -1,5 +1,8 @@
 # The Blood compiler, from its release archives. Nixpkgs has no package.
-{ lib, stdenv, fetchurl, makeWrapper, patchelf, llvmPackages }:
+#
+# It hashes its own executable and refuses std-store when a byte differs, so
+# patchelf is out: on Linux it needs a loader at /lib64 (nix-ld on NixOS).
+{ lib, stdenv, fetchurl, makeWrapper, llvmPackages }:
 let
   version = "0.0.20";
   archives = {
@@ -17,20 +20,13 @@ stdenv.mkDerivation {
     inherit (archive) hash;
   };
   sourceRoot = ".";
-  nativeBuildInputs = [ makeWrapper ] ++ lib.optional stdenv.hostPlatform.isLinux patchelf;
+  nativeBuildInputs = [ makeWrapper ];
   dontConfigure = true;
   dontBuild = true;
-  # std-store files are named by their own hash, so nothing may rewrite them.
   dontFixup = true;
   installPhase = ''
     mkdir -p $out/libexec/blood $out/bin
     cp -R blood blood-dev std-store $out/libexec/blood/
-  '' + lib.optionalString stdenv.hostPlatform.isLinux ''
-    for exe in blood blood-dev; do
-      patchelf --set-interpreter "$(cat $NIX_CC/nix-support/dynamic-linker)" \
-        --set-rpath ${lib.makeLibraryPath [ stdenv.cc.libc ]} $out/libexec/blood/$exe
-    done
-  '' + ''
     makeWrapper $out/libexec/blood/blood $out/bin/blood \
       --set-default BLOOD_CC ${llvmPackages.clang}/bin/clang
   '';
