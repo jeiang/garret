@@ -1,0 +1,22 @@
+namespace garret
+
+test "renders what was counted, and nothing else" {
+    provide { Metrics.Live(Cells.new(2)) } {
+        Metrics.add(.NarinfoHit, 3)
+        Metrics.set(.BumpQueueDepth, 0)
+        Metrics.observe(.QueryObject, 200_000)
+        Metrics.observe(.QueryObject, 2_000_000_000_000)
+        Metrics.request(.Narinfo, .Get, 200, 50_000)
+        let out = std.bytes.Bytes.new()
+        Metrics.render(mut out)
+        let text = out.to_str()?
+        assert text.contains("# TYPE garret_narinfo_requests_total counter\ngarret_narinfo_requests_total{outcome=\"hit\"} 3\n")
+        assert text.contains("garret_bump_queue_depth 0\n")
+        assert text.contains("garret_db_query_duration_seconds_bucket{query=\"get_object\",le=\"0.0001\"} 0\n")
+        assert text.contains("garret_db_query_duration_seconds_bucket{query=\"get_object\",le=\"0.00025\"} 1\n")
+        assert text.contains("garret_db_query_duration_seconds_bucket{query=\"get_object\",le=\"+Inf\"} 2\n")
+        assert text.contains("garret_db_query_duration_seconds_sum{query=\"get_object\"} 2000.0002\n")
+        assert text.contains("garret_http_requests_total{route=\"/{file}\",method=\"GET\",status=\"2xx\"} 1\n")
+        assert !text.contains("garret_degraded_total") && !text.contains("process_start_time_seconds") && !text.contains("HEAD")
+    }
+}

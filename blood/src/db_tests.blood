@@ -1,0 +1,36 @@
+namespace db
+
+/// A migrated database in memory.
+priv fn memory() -> sqlite.Db needs { sqlite.C } fails { sqlite.Error } {
+    let db = open(":memory:", true)?
+    migrate(db)?
+    db
+}
+
+test "migrating twice changes nothing" {
+    provide { sqlite.C } {
+        let db = memory()?
+        migrate(db)?
+        db.close()
+    }
+}
+
+test "a database from before pushed_at gets it from created_at" {
+    provide { sqlite.C } {
+        let db = memory()?
+        db.exec("ALTER TABLE objects DROP COLUMN pushed_at")?
+        db.exec("INSERT INTO objects VALUES ('h','p','n','x',1,'',1,NULL,NULL,'[]',NULL,42,43)")?
+        migrate(db)?
+        let st = db.prepare("SELECT pushed_at FROM objects")?
+        assert st.step()? && st.int(0) == 42
+        st.close()
+        db.close()
+    }
+}
+
+test "sigs render one line each, escapes undone" {
+    let out = std.bytes.Bytes.new()
+    push_sigs(b"[\"a-1:Zm9v+/==\",\"b\\\"c:eA==\"]", mut out)
+    push_sigs(b"[]", mut out)
+    assert out.to_str()? == "Sig: a-1:Zm9v+/==\nSig: b\"c:eA==\n"
+}

@@ -1,0 +1,182 @@
+/// The database both servers share. The Pusher owns the schema and every write but the Puller's
+/// last-accessed bumps.
+namespace db
+
+priv const SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS objects (
+  store_path_hash   TEXT PRIMARY KEY,
+  store_path        TEXT NOT NULL,
+  name              TEXT NOT NULL,
+  nar_hash          TEXT NOT NULL,
+  nar_size          INTEGER NOT NULL,
+  file_hash         TEXT NOT NULL,
+  file_size         INTEGER NOT NULL,
+  deriver           TEXT,
+  ca                TEXT,
+  sigs              TEXT NOT NULL,
+  pushed_by         TEXT,
+  created_at        INTEGER NOT NULL,
+  last_accessed_at  INTEGER NOT NULL,
+  pushed_at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS objects_name          ON objects(name);
+CREATE INDEX IF NOT EXISTS objects_last_accessed ON objects(last_accessed_at);
+CREATE INDEX IF NOT EXISTS objects_created       ON objects(created_at DESC, store_path_hash);
+
+CREATE TABLE IF NOT EXISTS object_refs (
+  referrer  TEXT NOT NULL REFERENCES objects ON DELETE CASCADE,
+  reference TEXT NOT NULL,          -- basename; may not be in the cache
+  reference_hash TEXT GENERATED ALWAYS AS (substr(reference, 1, 32)) VIRTUAL,
+  PRIMARY KEY (referrer, reference)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS object_refs_reference ON object_refs(reference_hash);
+
+CREATE TABLE IF NOT EXISTS pins (
+  name             TEXT PRIMARY KEY,
+  store_path_hash  TEXT NOT NULL REFERENCES objects ON DELETE CASCADE,
+  expires_at       INTEGER,          -- NULL = permanent
+  created_at       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pins_hash ON pins(store_path_hash);
+
+CREATE TABLE IF NOT EXISTS stats (
+  id           INTEGER PRIMARY KEY CHECK (id = 1),
+  total_bytes  INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO stats (id, total_bytes) VALUES (1, 0);
+"""
+
+/// WAL lets the Puller read while the Pusher writes. The size limit truncates the log after a large
+/// transaction, which checkpoints alone never do.
+priv const PRAGMAS: str = """
+PRAGMA journal_mode = WAL;
+PRAGMA journal_size_limit = 67108864;
+PRAGMA synchronous = NORMAL;
+PRAGMA mmap_size = 536870912;
+PRAGMA foreign_keys = ON;
+"""
+
+/// Opens the database with the pragmas both servers rely on. `create` is the Pusher's alone: a
+/// Puller that conjured an empty database at a mistyped path would serve silent 404s.
+///
+/// The `-wal` and `-shm` files stay on disk after the last connection closes, because the Puller's
+/// user cannot create files in the database directory and could not open it without them.
+pub fn open(path: str, create: bool) -> sqlite.Db needs { sqlite.C } fails { sqlite.Error } {
+    let db = sqlite.Db.open(path, create)?
+    db.busy_timeout(5000)
+    db.exec(PRAGMAS)?
+    db.persist_wal()?
+    db
+}
+
+/// Applies the schema. Safe to repeat.
+pub fn migrate(db: sqlite.Db) needs { sqlite.C } fails { sqlite.Error } {
+    db.exec(SCHEMA)?
+    let st = db.prepare("SELECT EXISTS (SELECT 1 FROM pragma_table_info('objects') WHERE name = 'pushed_at')")?
+    let has_pushed_at = st.step()? && st.int(0) == 1
+    st.close()
+    if !has_pushed_at {
+        // The best record of when an older row was last pushed is when it was first stored.
+        db.immediate() {
+            db.exec("ALTER TABLE objects ADD COLUMN pushed_at INTEGER NOT NULL DEFAULT 0")?
+            db.exec("UPDATE objects SET pushed_at = created_at")?
+        }?
+    }
+}
+
+/// The Puller's pull path: one connection with its statements prepared. One thread owns it.
+pub struct Reader {
+    priv db: sqlite.Db
+    priv narinfo: sqlite.Stmt
+    priv exists: sqlite.Stmt
+    /// Holds the `sigs` column while it is rendered.
+    priv sigs: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Opens a [[Reader]] whose reads wait at most `budget_ms` on another connection's lock.
+pub fn Reader.open(path: str, budget_ms: u64) -> Reader needs { sqlite.C } fails { sqlite.Error } {
+    let db = open(path, false)?
+    db.busy_timeout(budget_ms)
+    // One statement for the row and its references: each statement costs its own read lock.
+    let narinfo = db.prepare("SELECT store_path, file_hash, file_size, nar_hash, nar_size,
+            (SELECT group_concat(reference, ' ')
+             FROM (SELECT reference FROM object_refs WHERE referrer = ?1 ORDER BY reference)),
+            deriver, ca, sigs, last_accessed_at
+        FROM objects WHERE store_path_hash = ?1")?
+    let exists = db.prepare("SELECT 1 FROM objects WHERE store_path_hash = ?1")?
+    Reader { db, narinfo, exists }
+}
+
+pub fn Reader.close(move r: Reader) needs { sqlite.C } {
+    let Reader { db, narinfo, exists, .. } = move r
+    narinfo.close()
+    exists.close()
+    db.close()
+}
+
+/// Whether the cache holds this Object, and by the row ⇒ Blob invariant its Blob.
+pub fn Reader.exists(r: Reader, hash: [u8]) -> bool needs { sqlite.C } fails { sqlite.Error } {
+    defer r.exists.reset()
+    r.exists.bind_text(1, hash)
+    r.exists.step()?
+}
+
+/// Appends the Object's narinfo to `out` and answers when it was last accessed, or `.None` if the
+/// cache does not hold it.
+pub fn Reader.narinfo(mut r: Reader, hash: [u8], mut out: std.bytes.Bytes) -> Option<i64> needs { sqlite.C } fails { sqlite.Error } {
+    push_narinfo(r.narinfo, hash, mut r.sigs, mut out)?
+}
+
+priv fn push_narinfo(st: sqlite.Stmt, hash: [u8], mut sigs: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Option<i64> needs { sqlite.C } fails { sqlite.Error } {
+    defer st.reset()
+    st.bind_text(1, hash)
+    if !st.step()? { return .None }
+    out.push_str("StorePath: ")
+    st.push_text(0, mut out)
+    out.push_str("\nURL: nar/")
+    out.push_bytes(hash)
+    out.push_str(".nar.zst\nCompression: zstd\n")
+    push_line(st, 1, "FileHash: ", mut out)
+    out.push_str("FileSize: ")
+    out.push_i64(st.int(2))
+    out.push_str("\nNarHash: ")
+    st.push_text(3, mut out)
+    out.push_str("\nNarSize: ")
+    out.push_i64(st.int(4))
+    out.push_str("\nReferences: ")
+    st.push_text(5, mut out)
+    out.push_byte('\n')
+    push_line(st, 6, "Deriver: ", mut out)
+    push_line(st, 7, "CA: ", mut out)
+    sigs.clear()
+    st.push_text(8, mut sigs)
+    push_sigs(sigs, mut out)
+    .Some(st.int(9))
+}
+
+/// `label` and a text column on their own line, or nothing when the column is NULL or empty.
+priv fn push_line(st: sqlite.Stmt, col: i32, label: str, mut out: std.bytes.Bytes) needs { sqlite.C } {
+    let from = out.len()
+    out.push_str(label)
+    st.push_text(col, mut out)
+    if out.len() == from + label.len() { out.truncate(from) } else { out.push_byte('\n') }
+}
+
+/// A `Sig:` line for each string of the JSON array `json`.
+priv fn push_sigs(json: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < json.len() {
+        let open = std.bytes.find_byte(json, i, json.len(), '"')
+        if open == json.len() { return }
+        out.push_str("Sig: ")
+        i = open + 1
+        while i < json.len() && json[i] != '"' {
+            // Key names and base64 hold nothing JSON escapes but a quote or a backslash.
+            if json[i] == '\\' { i += 1 }
+            out.push_byte(json[i])
+            i += 1
+        }
+        out.push_byte('\n')
+        i += 1
+    }
+}

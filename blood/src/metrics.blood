@@ -1,0 +1,245 @@
+/// Prometheus metrics: every series is a variant below, counted lock-free in per-thread shards.
+namespace garret
+
+/// Counters, named as they are exported.
+@derive(std.Enum, std.EnumTag, Copy)
+pub enum Count {
+    @std.Name(text: "garret_narinfo_requests_total{outcome=\"hit\"}") NarinfoHit,
+    @std.Name(text: "garret_narinfo_requests_total{outcome=\"miss\"}") NarinfoMiss,
+    @std.Name(text: "garret_nar_requests_total{outcome=\"hit\"}") NarHit,
+    @std.Name(text: "garret_nar_requests_total{outcome=\"miss\"}") NarMiss,
+    @std.Name(text: "garret_degraded_total{reason=\"db_timeout\"}") DegradedTimeout,
+    @std.Name(text: "garret_degraded_total{reason=\"db_error\"}") DegradedError,
+    @std.Name(text: "garret_bump_debounced_total") BumpDebounced,
+    @std.Name(text: "garret_bump_dropped_total") BumpDropped,
+    @std.Name(text: "garret_bump_failures_total") BumpFailures,
+    @std.Name(text: "garret_s3_read_probes_total{outcome=\"ok\"}") ProbeOk,
+    @std.Name(text: "garret_s3_read_probes_total{outcome=\"failed\"}") ProbeFailed,
+    @std.Name(text: "garret_browse_requests_total{endpoint=\"objects\"}") BrowseObjects,
+    @std.Name(text: "garret_browse_requests_total{endpoint=\"object\"}") BrowseObject,
+    @std.Name(text: "garret_browse_requests_total{endpoint=\"tree\"}") BrowseTree,
+    @std.Name(text: "garret_browse_requests_total{endpoint=\"referrers\"}") BrowseReferrers,
+    @std.Name(text: "garret_browse_requests_total{endpoint=\"pins\"}") BrowsePins,
+    @std.Name(text: "garret_browse_auth_failures_total{reason=\"missing_bearer\"}") BrowseNoBearer,
+    @std.Name(text: "garret_browse_auth_failures_total{reason=\"token_rejected\"}") BrowseRejected,
+}
+
+/// Gauges. One that was never set is not exported.
+@derive(std.Enum, std.EnumTag, Copy)
+pub enum Gauge {
+    @std.Name(text: "garret_http_requests_in_flight") RequestsInFlight,
+    @std.Name(text: "garret_bump_queue_depth") BumpQueueDepth,
+    @std.Name(text: "process_start_time_seconds") StartTime,
+}
+
+/// Histograms, observed in the unit of their [[Hist.scale]].
+@derive(std.Enum, std.EnumTag, Copy)
+pub enum Hist {
+    @std.Name(text: "garret_db_query_duration_seconds{query=\"get_object\"}") QueryObject,
+    @std.Name(text: "garret_db_query_duration_seconds{query=\"exists\"}") QueryExists,
+    @std.Name(text: "garret_db_query_duration_seconds{query=\"bump_flush\"}") QueryBump,
+    @std.Name(text: "garret_presign_duration_seconds") Presign,
+    @std.Name(text: "garret_s3_read_probe_duration_seconds") Probe,
+}
+
+/// The route templates requests are labelled with; never a concrete path.
+@derive(std.Enum, std.EnumTag, Copy)
+pub enum Route {
+    @std.Name(text: "/{file}") Narinfo,
+    @std.Name(text: "/nar/{file}") Nar,
+    @std.Name(text: "/nix-cache-info") CacheInfo,
+    @std.Name(text: "/ready") Ready,
+    @std.Name(text: "/ready/deep") ReadyDeep,
+    @std.Name(text: "/api/v1/objects") Objects,
+    @std.Name(text: "/api/v1/objects/{hash}") Object,
+    @std.Name(text: "/api/v1/objects/{hash}/tree") ObjectTree,
+    @std.Name(text: "/api/v1/objects/{hash}/referrers") ObjectReferrers,
+    @std.Name(text: "/api/v1/pins") Pins,
+    @std.Name(text: "/api/v1/missing-paths") MissingPaths,
+    @std.Name(text: "/api/v1/nar/{hash}") Upload,
+    @std.Name(text: "/api/v1/discovery") Discovery,
+    @std.Name(text: "unmatched") Unmatched,
+}
+
+/// The buckets a histogram counts into, and the unit it observes.
+@derive(Copy)
+priv enum Scale { Latency }
+
+priv const LATENCY_NS: [u64; 19] = [100_000, 250_000, 500_000, 1_000_000, 5_000_000, 10_000_000, 50_000_000, 100_000_000, 250_000_000, 500_000_000, 1_000_000_000, 2_500_000_000, 5_000_000_000, 10_000_000_000, 30_000_000_000, 60_000_000_000, 120_000_000_000, 300_000_000_000, 900_000_000_000]
+priv const LATENCY_LE: [str; 19] = ["0.0001", "0.00025", "0.0005", "0.001", "0.005", "0.01", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "30", "60", "120", "300", "900"]
+
+priv fn Hist.scale(_h: Hist) -> Scale { .Latency }
+
+priv fn Scale.buckets(s: Scale) -> u64 { match s { .Latency => LATENCY_NS.len() } }
+priv fn Scale.bound(s: Scale, i: u64) -> u64 { match s { .Latency => LATENCY_NS[i] } }
+priv fn Scale.label(s: Scale, i: u64) -> str { match s { .Latency => LATENCY_LE[i].clone() } }
+/// Observed units in one exported unit.
+priv fn Scale.per_unit(s: Scale) -> f64 { match s { .Latency => 1e9 } }
+
+priv const METHODS: u64 = 6
+priv const CLASSES: u64 = 5
+/// One histogram's cells: up to 22 buckets with the overflow, then the sum.
+priv const HIST_CELLS: u64 = 24
+priv const HIST_SUM: u64 = 23
+priv const UNSET: u64 = 0x8000_0000_0000_0000
+
+priv fn counts() -> u64 { std.Variants.count<Count>() }
+priv fn routes() -> u64 { std.Variants.count<Route>() }
+priv fn requests_at() -> u64 { counts() }
+priv fn hists_at() -> u64 { requests_at() + routes() * METHODS * CLASSES }
+priv fn latencies_at() -> u64 { hists_at() + std.Variants.count<Hist>() * HIST_CELLS }
+/// Cells per shard, rounded up so two threads never share a cache line.
+priv fn shard_cells() -> u64 { (latencies_at() + routes() * METHODS * HIST_CELLS + 15) / 16 * 16 }
+
+/// The cells every series is counted in: one shard per serving thread, then the gauges.
+pub struct Cells {
+    priv shards: Vec<Atomic<u64>>
+    priv width: u64
+    priv gauges: Vec<Atomic<u64>>
+}
+
+pub fn Cells.new(threads: u64) -> Cells {
+    let gauges = Vec.zeroed_atomic_u64(std.Variants.count<Gauge>())
+    let unset: [Atomic<u64>] = gauges.view_of()
+    for i in 0..unset.len() { unset[i].store(UNSET, .Relaxed) }
+    Cells { shards: Vec.zeroed_atomic_u64(threads * shard_cells()), width: threads, gauges }
+}
+
+/// `method` as [[Metrics.request]] labels it: anything but the standard five is `OTHER`, so a client
+/// sending odd methods cannot mint series.
+priv fn method_index(method: http.Method) -> u64 {
+    match method { .Get => 0, .Head => 1, .Post => 2, .Put => 3, .Delete => 4, _ => 5 }
+}
+priv const METHOD_NAMES: [str; 6] = ["GET", "HEAD", "POST", "PUT", "DELETE", "OTHER"]
+priv const CLASS_NAMES: [str; 5] = ["1xx", "2xx", "3xx", "4xx", "5xx"]
+
+pub shareable service Metrics default Metrics.Null {
+    fn add(c: Count, n: u64)
+    fn set(g: Gauge, value: i64)
+    fn shift(g: Gauge, by: i64)
+    fn observe(h: Hist, value: u64)
+    /// One finished HTTP request, `ns` after its head arrived.
+    fn request(route: Route, method: http.Method, status: u16, ns: u64)
+    /// Appends every series that has a value, in the Prometheus text format.
+    fn render(mut out: std.bytes.Bytes)
+}
+
+pub layer Metrics.Null: Metrics {
+    fn add(_c: Count, _n: u64) {}
+    fn set(_g: Gauge, _value: i64) {}
+    fn shift(_g: Gauge, _by: i64) {}
+    fn observe(_h: Hist, _value: u64) {}
+    fn request(_route: Route, _method: http.Method, _status: u16, _ns: u64) {}
+    fn render(mut _out: std.bytes.Bytes) {}
+}
+
+pub layer Metrics.Live(move cells: Cells): Metrics {
+    fn add(c: Count, n: u64) { cells.bump(c.tag(), n) }
+    fn set(g: Gauge, value: i64) {
+        let gauges: [Atomic<u64>] = cells.gauges.view_of()
+        gauges[g.tag()].store(value.to_u64(), .Relaxed)
+    }
+    fn shift(g: Gauge, by: i64) {
+        let gauges: [Atomic<u64>] = cells.gauges.view_of()
+        let _ = gauges[g.tag()].compare_exchange(UNSET, 0, .Relaxed, .Relaxed)
+        let _ = gauges[g.tag()].fetch_add(by.to_u64(), .Relaxed)
+    }
+    fn observe(h: Hist, value: u64) { cells.observe(hists_at() + h.tag() * HIST_CELLS, h.scale(), value) }
+    fn request(route: Route, method: http.Method, status: u16, ns: u64) {
+        let row = route.tag() * METHODS + method_index(method)
+        cells.bump(requests_at() + row * CLASSES + (status / 100 - 1).to_u64(), 1)
+        cells.observe(latencies_at() + row * HIST_CELLS, .Latency, ns)
+    }
+    fn render(mut out: std.bytes.Bytes) { cells.render(mut out) }
+}
+
+/// Adds to `at` in the calling thread's shard.
+@inline
+priv fn Cells.bump(cells: Cells, at: u64, n: u64) {
+    let shards: [Atomic<u64>] = cells.shards.view_of()
+    let _ = shards[std.tasks.job_id() % cells.width * shard_cells() + at].fetch_add(n, .Relaxed)
+}
+
+priv fn Cells.observe(cells: Cells, at: u64, scale: Scale, value: u64) {
+    let bucket: u64 = 0
+    while bucket < scale.buckets() && value > scale.bound(bucket) { bucket += 1 }
+    cells.bump(at + bucket, 1)
+    cells.bump(at + HIST_SUM, value)
+}
+
+/// `at` summed over every shard.
+priv fn Cells.total(cells: Cells, at: u64) -> u64 {
+    let shards: [Atomic<u64>] = cells.shards.view_of()
+    let sum: u64 = 0
+    for shard in 0..cells.width { sum += shards[shard * shard_cells() + at].load(.Relaxed) }
+    sum
+}
+
+/// Splits `name{labels}` into the name and the labels without their braces.
+priv fn split_series(series: str) -> (str, str) {
+    let brace = series.find("{") ?? series.len()
+    if brace == series.len() { (series.clone(), "") } else { (series[..brace].clone(), series[brace + 1..series.len() - 1].clone()) }
+}
+
+/// Writes `# TYPE` once per family; series of one family are declared together.
+priv fn type_line(mut out: std.bytes.Bytes, mut last: str, name: str, kind: str) {
+    if last == name { return }
+    out.push_str("# TYPE $name $kind\n")
+    last = name.clone()
+}
+
+priv fn Cells.render_hist(cells: Cells, mut out: std.bytes.Bytes, mut last: str, name: str, labels: str, at: u64, scale: Scale) {
+    let sep = if labels.is_empty() { "" } else { "," }
+    let braced = if labels.is_empty() { "" } else { "{$labels}" }
+    let rows = std.bytes.Bytes.new()
+    let seen: u64 = 0
+    for i in 0..scale.buckets() {
+        seen += cells.total(at + i)
+        rows.push_str("${name}_bucket{$labels${sep}le=\"${scale.label(i)}\"} $seen\n")
+    }
+    seen += cells.total(at + scale.buckets())
+    if seen == 0 { return }
+    type_line(mut out, mut last, name, "histogram")
+    out.push_bytes(rows)
+    let sum = cells.total(at + HIST_SUM).to_f64() / scale.per_unit()
+    out.push_str("${name}_bucket{$labels${sep}le=\"+Inf\"} $seen\n${name}_sum$braced $sum\n${name}_count$braced $seen\n")
+}
+
+priv fn Cells.render(cells: Cells, mut out: std.bytes.Bytes) {
+    let last = ""
+    let gauges: [Atomic<u64>] = cells.gauges.view_of()
+    for c in std.Variants.values<Count>() {
+        let n = cells.total(c.tag())
+        if n == 0 { continue }
+        let (name, _) = split_series(c.name())
+        type_line(mut out, mut last, name, "counter")
+        out.push_str("${c.name()} $n\n")
+    }
+    for g in std.Variants.values<Gauge>() {
+        let raw = gauges[g.tag()].load(.Relaxed)
+        if raw == UNSET { continue }
+        let (name, _) = split_series(g.name())
+        type_line(mut out, mut last, name, "gauge")
+        out.push_str("${g.name()} ${raw.to_i64()}\n")
+    }
+    for h in std.Variants.values<Hist>() {
+        let (name, labels) = split_series(h.name())
+        cells.render_hist(mut out, mut last, name, labels, hists_at() + h.tag() * HIST_CELLS, h.scale())
+    }
+    for r in std.Variants.values<Route>() {
+        for m in 0..METHODS {
+            for class in 0..CLASSES {
+                let n = cells.total(requests_at() + (r.tag() * METHODS + m) * CLASSES + class)
+                if n == 0 { continue }
+                type_line(mut out, mut last, "garret_http_requests_total", "counter")
+                out.push_str("garret_http_requests_total{route=\"${r.name()}\",method=\"${METHOD_NAMES[m]}\",status=\"${CLASS_NAMES[class]}\"} $n\n")
+            }
+        }
+    }
+    for r in std.Variants.values<Route>() {
+        for m in 0..METHODS {
+            let labels = "route=\"${r.name()}\",method=\"${METHOD_NAMES[m]}\""
+            cells.render_hist(mut out, mut last, "garret_http_request_duration_seconds", labels, latencies_at() + (r.tag() * METHODS + m) * HIST_CELLS, .Latency)
+        }
+    }
+}

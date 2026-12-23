@@ -1,0 +1,193 @@
+/// SQLite over its C API. Nothing here knows Garret's schema.
+namespace sqlite
+
+/// Connections, statements and text columns are raw C addresses, passed as `u64`.
+pub shareable extern service C {
+    fn open_v2(@ptr path: [u8], mut db: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2";
+    fn close_v2(db: u64) -> i32 = "sqlite3_close_v2";
+    fn exec(db: u64, @ptr sql: [u8], callback: u64, arg: u64, errmsg: u64) -> i32 = "sqlite3_exec";
+    fn errmsg(db: u64) -> u64 = "sqlite3_errmsg";
+    fn extended_errcode(db: u64) -> i32 = "sqlite3_extended_errcode";
+    fn busy_timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout";
+    fn changes(db: u64) -> i32 = "sqlite3_changes";
+    fn file_control(db: u64, @ptr schema: [u8], op: i32, mut arg: i32) -> i32 = "sqlite3_file_control";
+    fn prepare_v3(db: u64, @ptr sql: [u8], len: i32, flags: u32, mut stmt: u64, tail: u64) -> i32 = "sqlite3_prepare_v3";
+    fn finalize(stmt: u64) -> i32 = "sqlite3_finalize";
+    fn db_handle(stmt: u64) -> u64 = "sqlite3_db_handle";
+    fn bind_text(stmt: u64, at: i32, @ptr text: [u8], len: i32, destroy: u64) -> i32 = "sqlite3_bind_text";
+    fn bind_int64(stmt: u64, at: i32, value: i64) -> i32 = "sqlite3_bind_int64";
+    fn bind_null(stmt: u64, at: i32) -> i32 = "sqlite3_bind_null";
+    fn step(stmt: u64) -> i32 = "sqlite3_step";
+    fn reset(stmt: u64) -> i32 = "sqlite3_reset";
+    fn column_type(stmt: u64, col: i32) -> i32 = "sqlite3_column_type";
+    fn column_text(stmt: u64, col: i32) -> u64 = "sqlite3_column_text";
+    fn column_bytes(stmt: u64, col: i32) -> i32 = "sqlite3_column_bytes";
+    fn column_int64(stmt: u64, col: i32) -> i64 = "sqlite3_column_int64";
+    fn strlen(text: u64) -> u64 = "strlen";
+    fn copy(@ptr mut dst: [u8], src: u64, len: u64) -> u64 = "memcpy";
+}
+
+pub const OK: i32 = 0
+pub const NOTFOUND: i32 = 12
+priv const ROW: i32 = 100
+priv const DONE: i32 = 101
+priv const TYPE_NULL: i32 = 5
+/// `SQLITE_TRANSIENT`: SQLite copies the text during the bind.
+priv const COPIED: u64 = std.u64.MAX
+priv const PREPARE_PERSISTENT: u32 = 1
+priv const OPEN_READWRITE: i32 = 0x2
+priv const OPEN_CREATE: i32 = 0x4
+priv const OPEN_URI: i32 = 0x40
+priv const OPEN_NOMUTEX: i32 = 0x8000
+priv const FCNTL_PERSIST_WAL: i32 = 10
+
+/// What SQLite answered: its extended result code and message.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: i32
+    pub msg: str
+}
+
+/// One connection, used by one thread at a time.
+pub struct Db { priv raw: u64 }
+
+/// One prepared statement. It must be closed before its connection.
+pub struct Stmt { priv raw: u64 }
+
+priv fn c_text(at: u64) -> str needs { C } {
+    let out = std.bytes.Bytes.new()
+    append(at, C.strlen(at), mut out)
+    out.into_str_lossy()
+}
+
+priv fn append(at: u64, len: u64, mut out: std.bytes.Bytes) needs { C } {
+    if len == 0 { return }
+    let from = out.len()
+    out.resize(from + len, 0)
+    let _ = C.copy(mut out.slice_mut(from, from + len), at, len)
+}
+
+priv fn c_string(s: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1)
+    out.push_str(s)
+    out.push_byte(0)
+    out
+}
+
+priv fn error_of(db: u64) -> Error needs { C } { Error { code: C.extended_errcode(db), msg: c_text(C.errmsg(db)) } }
+
+/// Opens `path` (or a `file:` URI) for reading and writing. Only with `create` may it be absent.
+pub fn Db.open(path: str, create: bool) -> Db needs { C } fails { Error } {
+    let flags = OPEN_READWRITE | OPEN_URI | OPEN_NOMUTEX | (if create { OPEN_CREATE } else { 0 })
+    let raw: u64 = 0
+    if C.open_v2(c_string(path), mut raw, flags, 0) != OK {
+        let e = error_of(raw)
+        let _ = C.close_v2(raw)
+        fail e
+    }
+    Db { raw }
+}
+
+pub fn Db.close(move db: Db) needs { C } { let _ = C.close_v2(db.raw) }
+
+/// Runs every statement in `sql`, ignoring any rows.
+pub fn Db.exec(db: Db, sql: str) needs { C } fails { Error } {
+    if C.exec(db.raw, c_string(sql), 0, 0, 0) != OK { fail error_of(db.raw) }
+}
+
+/// Prepares the one statement in `sql`, to be kept and reused.
+pub fn Db.prepare(db: Db, sql: str) -> Stmt needs { C } fails { Error } {
+    let raw: u64 = 0
+    if C.prepare_v3(db.raw, sql, sql.len().to_i32(), PREPARE_PERSISTENT, mut raw, 0) != OK { fail error_of(db.raw) }
+    Stmt { raw }
+}
+
+/// How long a call waits on another connection's lock before it fails busy.
+pub fn Db.busy_timeout(db: Db, ms: u64) needs { C } { let _ = C.busy_timeout(db.raw, ms.to_i32()) }
+
+/// Rows the last INSERT, UPDATE or DELETE changed.
+pub fn Db.changes(db: Db) -> i64 needs { C } { C.changes(db.raw).to_i64() }
+
+/// Keeps `-wal` and `-shm` on disk when the last connection closes.
+pub fn Db.persist_wal(db: Db) needs { C } fails { Error } {
+    let on: i32 = 1
+    let rc = C.file_control(db.raw, b"main\0", FCNTL_PERSIST_WAL, mut on)
+    // An in-memory database has no file to keep.
+    if rc != OK && rc != NOTFOUND { fail Error { code: rc, msg: "enabling persistent WAL" } }
+}
+
+/// Runs `body` in one IMMEDIATE transaction, rolled back if it fails. IMMEDIATE, because a deferred
+/// transaction that reads first and writes later fails busy at once instead of waiting.
+pub fn Db.immediate<R>(db: Db, body: () -> R from { body } fails E) -> R needs { C } fails { Error, E } {
+    db.exec("BEGIN IMMEDIATE")?
+    let done = false
+    defer { if !done { let _ = try db.exec("ROLLBACK") } }
+    let result = body()?
+    db.exec("COMMIT")?
+    done = true
+    result
+}
+
+pub fn Stmt.close(move st: Stmt) needs { C } { let _ = C.finalize(st.raw) }
+
+pub fn Stmt.bind_text(st: Stmt, at: i32, text: [u8]) needs { C } {
+    // An empty slice may pass NULL, which SQLite would bind as NULL rather than ''.
+    let rc = if text.len() == 0 { C.bind_text(st.raw, at, b"\0", 0, COPIED) } else { C.bind_text(st.raw, at, text, text.len().to_i32(), COPIED) }
+    assert rc == OK
+}
+
+pub fn Stmt.bind_int(st: Stmt, at: i32, value: i64) needs { C } { assert C.bind_int64(st.raw, at, value) == OK }
+
+pub fn Stmt.bind_opt_text(st: Stmt, at: i32, text: Option<str>) needs { C } {
+    match text {
+        .Some(s) => st.bind_text(at, s),
+        .None => { assert C.bind_null(st.raw, at) == OK },
+    }
+}
+
+pub fn Stmt.bind_opt_int(st: Stmt, at: i32, value: Option<i64>) needs { C } {
+    match value {
+        .Some(n) => st.bind_int(at, n),
+        .None => { assert C.bind_null(st.raw, at) == OK },
+    }
+}
+
+/// Advances to the next row: `false` once there are no more.
+pub fn Stmt.step(st: Stmt) -> bool needs { C } fails { Error } {
+    let rc = C.step(st.raw)
+    if rc == ROW { return true }
+    if rc == DONE { return false }
+    fail error_of(C.db_handle(st.raw))
+}
+
+/// Ends the current run, releasing its read lock, so the statement can be bound and stepped again.
+pub fn Stmt.reset(st: Stmt) needs { C } { let _ = C.reset(st.raw) }
+
+/// Steps a statement that returns no rows, then resets it.
+pub fn Stmt.run(st: Stmt) needs { C } fails { Error } {
+    defer st.reset()
+    let _ = st.step()?
+}
+
+pub fn Stmt.is_null(st: Stmt, col: i32) -> bool needs { C } { C.column_type(st.raw, col) == TYPE_NULL }
+pub fn Stmt.int(st: Stmt, col: i32) -> i64 needs { C } { C.column_int64(st.raw, col) }
+
+/// Appends a text column's bytes to `out`; a NULL appends nothing.
+pub fn Stmt.push_text(st: Stmt, col: i32, mut out: std.bytes.Bytes) needs { C } {
+    let at = C.column_text(st.raw, col)
+    append(at, C.column_bytes(st.raw, col).to_u64(), mut out)
+}
+
+pub fn Stmt.text(st: Stmt, col: i32) -> str needs { C } {
+    let out = std.bytes.Bytes.new()
+    st.push_text(col, mut out)
+    out.into_str_lossy()
+}
+
+pub fn Stmt.opt_text(st: Stmt, col: i32) -> Option<str> needs { C } {
+    if st.is_null(col) { .None } else { .Some(st.text(col)) }
+}
+
+pub fn Stmt.opt_int(st: Stmt, col: i32) -> Option<i64> needs { C } {
+    if st.is_null(col) { .None } else { .Some(st.int(col)) }
+}

@@ -1,0 +1,370 @@
+/// The TOML config files, one per server: the same keys and defaults as the Rust servers.
+namespace config
+
+/// Why a config was refused, naming the key at fault.
+@derive(Eq, Show)
+pub struct Error { pub msg: str }
+
+/// `[s3]`: where Blobs live.
+pub struct S3 {
+    pub bucket: str
+    pub endpoint_url: Option<str>
+    pub aws_region: str
+    pub path_style: bool
+    /// Both or neither; absent means `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
+    pub access_key_id: Option<str>
+    pub secret_access_key: Option<str>
+    /// Deadline for one S3 call, retries included.
+    pub operation_timeout_secs: u64
+    pub operation_attempt_timeout_secs: Option<u64>
+    /// Sign upload bodies instead of sending `UNSIGNED-PAYLOAD` with a CRC32.
+    pub sign_payload: bool
+}
+
+/// One trusted OIDC issuer. The GitHub fields are its authorization gates.
+pub struct Issuer {
+    pub issuer: str
+    pub audience: str
+    pub extra_audiences: Vec<str>
+    pub client_id: Option<str>
+    /// An `http(s)` URL, or a path to a static JWKS file.
+    pub jwks_url: Option<str>
+    pub github_owner_id: Option<str>
+    pub ref_patterns: Vec<str>
+    pub ref_protected: Option<bool>
+    pub repository_ids: Vec<str>
+    pub event_names: Vec<str>
+    pub job_workflow_refs: Vec<str>
+    pub allowed_groups: Vec<str>
+}
+
+/// `[limits]`: the caps the Pusher's memory is bounded by.
+@derive(Copy)
+pub struct Limits {
+    pub max_concurrent_uploads: u64 = 16
+    pub max_in_flight_bytes: u64 = 268_435_456
+    pub part_size: u64 = 16_777_216
+    pub max_parts_in_flight: u64 = 4
+    pub body_idle_timeout_secs: u64 = 60
+}
+
+/// `[gc]`: the Quota and when eviction starts and stops.
+@derive(Copy)
+pub struct Gc {
+    pub quota_bytes: u64
+    pub high_watermark: f64
+    pub low_watermark: f64
+    pub interval_secs: u64
+}
+
+pub fn Gc.high(gc: Gc) -> i64 { (gc.quota_bytes.to_f64() * gc.high_watermark).to_i64() }
+pub fn Gc.low(gc: Gc) -> i64 { (gc.quota_bytes.to_f64() * gc.low_watermark).to_i64() }
+
+pub struct Pusher {
+    pub listen: str
+    pub metrics_listen: str
+    pub db_path: str
+    pub s3: S3
+    pub store_dir: str
+    pub signing_key_files: Vec<str>
+    pub puller_endpoint: Option<str>
+    pub oidc: Vec<Issuer>
+    pub limits: Limits
+    pub gc: Option<Gc>
+    /// How long a Blob with no row, or an idle multipart, must persist before the sweep removes it.
+    pub orphan_grace_secs: u64
+    pub admin_socket: Option<str>
+    pub telemetry: bool
+}
+
+pub struct Puller {
+    pub listen: str
+    pub metrics_listen: str
+    pub db_path: str
+    pub s3: S3
+    pub store_dir: str
+    pub presign_ttl_secs: u64
+    pub browse_oidc: Option<Issuer>
+    pub bump_debounce_secs: u64
+    pub db_wait_timeout_secs: u64
+    pub db_read_budget_ms: u64
+    pub telemetry: bool
+}
+
+/// S3's part size range.
+priv const MIN_PART_SIZE: u64 = 5_242_880
+priv const MAX_PART_SIZE: u64 = 5_368_709_120
+/// Any repository can mint a token from this issuer.
+priv const GITHUB_ISSUER: str = "https://token.actions.githubusercontent.com"
+
+/// One table, read key by key. [[Section.done]] refuses the keys nobody read, so a typo or a
+/// misplaced key fails loudly.
+priv struct Section {
+    /// How errors name this table: `""` for the root, `"s3."` for `[s3]`.
+    at: str
+    entries: Vec<toml.Entry>
+}
+
+priv fn Section.take(mut s: Section, key: str) -> Option<toml.Value> {
+    let .Some(at) = s.entries.find_index { e => e.key == key } else { return .None }
+    match move (try s.entries.remove(at)) {
+        .Ok(entry) => .Some(entry.value),
+        .Err(_) => .None,
+    }
+}
+
+priv fn Section.wrong(s: Section, key: str, want: str) -> Error { Error { msg: "${s.at}$key must be $want" } }
+
+priv fn Section.done(s: Section) fails { Error } {
+    if s.entries.len() > 0 { fail Error { msg: "unknown key ${s.at}${s.entries[0].key}" } }
+}
+
+priv fn Section.opt_text(mut s: Section, key: str) -> Option<str> fails { Error } {
+    match move s.take(key) {
+        .None => .None,
+        .Some(.Str { v }) => .Some(v),
+        _ => fail s.wrong(key, "a string"),
+    }
+}
+
+priv fn Section.text(mut s: Section, key: str) -> str fails { Error } {
+    match move s.opt_text(key)? {
+        .Some(v) => v,
+        .None => fail Error { msg: "missing key ${s.at}$key" },
+    }
+}
+
+priv fn Section.texts(mut s: Section, key: str) -> Vec<str> fails { Error } {
+    match move s.take(key) {
+        .None => [],
+        .Some(.Array { items }) => {
+            let out: Vec<str> = []
+            for item in move items {
+                match move item {
+                    .Str { v } => out.push(v),
+                    _ => fail s.wrong(key, "a list of strings"),
+                }
+            }
+            out
+        },
+        _ => fail s.wrong(key, "a list of strings"),
+    }
+}
+
+priv fn Section.opt_bool(mut s: Section, key: str) -> Option<bool> fails { Error } {
+    match s.take(key) {
+        .None => .None,
+        .Some(.Bool { v }) => .Some(v),
+        _ => fail s.wrong(key, "true or false"),
+    }
+}
+
+priv fn Section.opt_count(mut s: Section, key: str, min: u64) -> Option<u64> fails { Error } {
+    match s.take(key) {
+        .None => .None,
+        .Some(.Int { v }) => if v >= 0 && v.to_u64() >= min { .Some(v.to_u64()) } else { fail s.wrong(key, "at least $min") },
+        _ => fail s.wrong(key, "a whole number"),
+    }
+}
+
+priv fn Section.count(mut s: Section, key: str, min: u64, default: u64) -> u64 fails { Error } {
+    s.opt_count(key, min)? ?? default
+}
+
+priv fn Section.ratio(mut s: Section, key: str, default: f64) -> f64 fails { Error } {
+    match s.take(key) {
+        .None => default,
+        .Some(.Float { v }) => v,
+        .Some(.Int { v }) => v.to_f64(),
+        _ => fail s.wrong(key, "a number"),
+    }
+}
+
+priv fn section_of(move value: toml.Value, at: str) -> Section fails { Error } {
+    match move value {
+        .Table { entries } => Section { at: at.clone(), entries },
+        _ => fail Error { msg: "$at must be a table" },
+    }
+}
+
+priv fn Section.opt_section(mut s: Section, key: str) -> Option<Section> fails { Error } {
+    match move s.take(key) {
+        .None => .None,
+        .Some(value) => .Some(section_of(move value, "${s.at}$key.")?),
+    }
+}
+
+priv fn read_s3(mut root: Section) -> S3 fails { Error } {
+    let .Some(s) = root.opt_section("s3")? else { fail Error { msg: "missing section [s3]" } }
+    let out = S3 {
+        bucket: s.text("bucket")?,
+        endpoint_url: s.opt_text("endpoint_url")?,
+        aws_region: s.opt_text("region")? ?? "us-east-1",
+        path_style: s.opt_bool("path_style")? ?? true,
+        access_key_id: s.opt_text("access_key_id")?,
+        secret_access_key: s.opt_text("secret_access_key")?,
+        operation_timeout_secs: s.count("operation_timeout_secs", 1, 60)?,
+        operation_attempt_timeout_secs: s.opt_count("operation_attempt_timeout_secs", 1)?,
+        sign_payload: s.opt_bool("sign_payload")? ?? false,
+    }
+    s.done()?
+    if out.access_key_id.is_some() != out.secret_access_key.is_some() {
+        fail Error { msg: "s3.access_key_id and s3.secret_access_key must be set together or both omitted" }
+    }
+    if out.operation_attempt_timeout_secs is .Some(attempt) && attempt >= out.operation_timeout_secs {
+        fail Error { msg: "s3.operation_attempt_timeout_secs ($attempt) must be below s3.operation_timeout_secs (${out.operation_timeout_secs})" }
+    }
+    out
+}
+
+priv fn read_issuer(move s: Section) -> Issuer fails { Error } {
+    let out = Issuer {
+        issuer: s.text("issuer")?,
+        audience: s.text("audience")?,
+        extra_audiences: s.texts("extra_audiences")?,
+        client_id: s.opt_text("client_id")?,
+        jwks_url: s.opt_text("jwks_url")?,
+        github_owner_id: s.opt_text("github_owner_id")?,
+        ref_patterns: s.texts("ref_patterns")?,
+        ref_protected: s.opt_bool("ref_protected")?,
+        repository_ids: s.texts("repository_ids")?,
+        event_names: s.texts("event_names")?,
+        job_workflow_refs: s.texts("job_workflow_refs")?,
+        allowed_groups: s.texts("allowed_groups")?,
+    }
+    s.done()?
+    let name = out.issuer.clone()
+    if out.audience.is_empty() { fail Error { msg: "issuer $name: audience must not be empty" } }
+    if name == GITHUB_ISSUER && out.github_owner_id is .None && out.repository_ids.is_empty() {
+        fail Error { msg: "issuer $name needs github_owner_id or repository_ids: any GitHub repository can mint a token for this audience" }
+    }
+    // A path is a local JWKS file: the sanctioned development override.
+    let fetched = out.jwks_url.clone() ?? name.clone()
+    if out.jwks_url is .None || is_remote_url(fetched) { check_remote_url(fetched)? }
+    out
+}
+
+/// Whether a JWKS location is a URL to fetch rather than a local file path.
+pub fn is_remote_url(url: str) -> bool { url.starts_with("http://") || url.starts_with("https://") }
+
+/// Discovery and JWKS URLs must be https; plain http is for an issuer on a loopback host only.
+pub fn check_remote_url(url: str) fails { Error } {
+    let parsed = http.parse_url(url) catch { _ => fail Error { msg: "invalid URL $url" } }
+    let loopback = parsed.host == "localhost" || parsed.host == "127.0.0.1" || parsed.host == "[::1]" || parsed.host == "::1"
+    if parsed.scheme is .Http && !loopback { fail Error { msg: "$url must be https (http only for loopback hosts)" } }
+}
+
+priv fn read_gc(mut root: Section) -> Option<Gc> fails { Error } {
+    let .Some(s) = root.opt_section("gc")? else { return .None }
+    let .Some(quota_bytes) = s.opt_count("quota_bytes", 1)? else { fail Error { msg: "missing key gc.quota_bytes" } }
+    let gc = Gc {
+        quota_bytes,
+        high_watermark: s.ratio("high_watermark", 0.95)?,
+        low_watermark: s.ratio("low_watermark", 0.85)?,
+        interval_secs: s.count("interval_secs", 1, 300)?,
+    }
+    s.done()?
+    if !(gc.high_watermark > 0.0 && gc.high_watermark <= 1.0) { fail Error { msg: "gc.high_watermark must be in (0, 1], got ${gc.high_watermark}" } }
+    if !(gc.low_watermark > 0.0 && gc.low_watermark <= 1.0) { fail Error { msg: "gc.low_watermark must be in (0, 1], got ${gc.low_watermark}" } }
+    if gc.low_watermark >= gc.high_watermark { fail Error { msg: "gc.low_watermark (${gc.low_watermark}) must be below gc.high_watermark (${gc.high_watermark})" } }
+    .Some(gc)
+}
+
+priv fn read_limits(mut root: Section) -> Limits fails { Error } {
+    let .Some(s) = root.opt_section("limits")? else { return Limits {} }
+    let d = Limits {}
+    let out = Limits {
+        max_concurrent_uploads: s.count("max_concurrent_uploads", 1, d.max_concurrent_uploads)?,
+        max_in_flight_bytes: s.count("max_in_flight_bytes", 0, d.max_in_flight_bytes)?,
+        part_size: s.count("part_size", 0, d.part_size)?,
+        max_parts_in_flight: s.count("max_parts_in_flight", 1, d.max_parts_in_flight)?,
+        body_idle_timeout_secs: s.count("body_idle_timeout_secs", 1, d.body_idle_timeout_secs)?,
+    }
+    s.done()?
+    if out.part_size < MIN_PART_SIZE || out.part_size > MAX_PART_SIZE {
+        fail Error { msg: "limits.part_size must be between 5 MiB and 5 GiB (S3's part size range), got ${out.part_size}" }
+    }
+    if out.max_in_flight_bytes < out.part_size {
+        fail Error { msg: "limits.max_in_flight_bytes (${out.max_in_flight_bytes}) must be at least limits.part_size (${out.part_size})" }
+    }
+    out
+}
+
+/// Whether `[telemetry]` is present. Its keys are checked, though nothing is exported.
+priv fn read_telemetry(mut root: Section) -> bool fails { Error } {
+    let .Some(s) = root.opt_section("telemetry")? else { return false }
+    let _ = s.opt_text("endpoint")?
+    let _ = s.opt_text("service_name")?
+    let ratio = s.ratio("sample_ratio", 1.0)?
+    if !(ratio >= 0.0 && ratio <= 1.0) { fail Error { msg: "telemetry.sample_ratio must be between 0.0 and 1.0, got $ratio" } }
+    s.done()?
+    true
+}
+
+priv fn read_root(text: str) -> Section fails { Error } {
+    let doc = toml.parse(text) catch { toml.Error { line, msg, .. } => fail Error { msg: "line $line: $msg" } }
+    section_of(move doc, "")?
+}
+
+pub fn parse_puller(text: str) -> Puller fails { Error } {
+    let s = read_root(text)?
+    let out = Puller {
+        listen: s.opt_text("listen")? ?? "127.0.0.1:8081",
+        metrics_listen: s.opt_text("metrics_listen")? ?? "127.0.0.1:9092",
+        db_path: s.text("db_path")?,
+        s3: read_s3(mut s)?,
+        store_dir: s.opt_text("store_dir")? ?? "/nix/store",
+        presign_ttl_secs: s.count("presign_ttl_secs", 0, 3600)?,
+        browse_oidc: match move s.opt_section("browse_oidc")? { .Some(i) => .Some(read_issuer(move i)?), .None => .None },
+        bump_debounce_secs: s.count("bump_debounce_secs", 0, 86400)?,
+        db_wait_timeout_secs: s.count("db_wait_timeout_secs", 1, 300)?,
+        db_read_budget_ms: s.count("db_read_budget_ms", 1, 250)?,
+        telemetry: read_telemetry(mut s)?,
+    }
+    // Signing here is one hash, never a call that could overrun a budget.
+    let _ = s.count("presign_budget_ms", 1, 250)?
+    s.done()?
+    // 7 days is SigV4's longest presigned URL.
+    if out.presign_ttl_secs < 1 || out.presign_ttl_secs > 604_800 {
+        fail Error { msg: "presign_ttl_secs must be between 1 and 604800, got ${out.presign_ttl_secs}" }
+    }
+    out
+}
+
+pub fn parse_pusher(text: str) -> Pusher fails { Error } {
+    let s = read_root(text)?
+    let oidc: Vec<Issuer> = []
+    match move s.take("oidc") {
+        .Some(.Array { items }) => for item in move items { oidc.push(read_issuer(section_of(move item, "oidc.")?)?) },
+        .Some(_) => fail Error { msg: "oidc must be a list of tables" },
+        .None => (),
+    }
+    if oidc.is_empty() { fail Error { msg: "oidc: at least one issuer is required; garret has no auth-disable mode" } }
+    let grace: u64 = match move s.opt_section("storage")? {
+        .Some(st) => {
+            let n = st.count("orphan_grace_secs", 0, 86400)?
+            st.done()?
+            n
+        },
+        .None => 86400,
+    }
+    let keys = s.texts("signing_key_files")?
+    if keys.is_empty() { fail Error { msg: "signing_key_files must name at least one key" } }
+    let out = Pusher {
+        listen: s.opt_text("listen")? ?? "127.0.0.1:8080",
+        metrics_listen: s.opt_text("metrics_listen")? ?? "127.0.0.1:9091",
+        db_path: s.text("db_path")?,
+        s3: read_s3(mut s)?,
+        store_dir: s.opt_text("store_dir")? ?? "/nix/store",
+        signing_key_files: keys,
+        puller_endpoint: s.opt_text("puller_endpoint")?,
+        oidc,
+        limits: read_limits(mut s)?,
+        gc: read_gc(mut s)?,
+        orphan_grace_secs: grace,
+        admin_socket: s.opt_text("admin_socket")?,
+        telemetry: read_telemetry(mut s)?,
+    }
+    s.done()?
+    out
+}

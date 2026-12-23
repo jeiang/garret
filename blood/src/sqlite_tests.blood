@@ -1,0 +1,44 @@
+namespace sqlite
+
+test "binds and reads every column kind" {
+    provide { C } {
+        let db = Db.open(":memory:", true)?
+        let st = db.prepare("SELECT ?1, ?2, ?3, ?4, ?5")?
+        st.bind_text(1, "héllo")
+        st.bind_text(2, "")
+        st.bind_opt_text(3, .None)
+        st.bind_int(4, -7)
+        st.bind_opt_int(5, .None)
+        assert st.step()?
+        assert st.text(0) == "héllo"
+        assert st.opt_text(1) == .Some("")
+        assert st.opt_text(2) is .None
+        assert st.int(3) == -7
+        assert st.opt_int(4) is .None
+        assert !st.step()?
+        st.close()
+        db.close()
+    }
+}
+
+test "a failed transaction leaves nothing behind" {
+    provide { C } {
+        let db = Db.open(":memory:", true)?
+        db.exec("CREATE TABLE t (x INTEGER UNIQUE)")?
+        let outcome = try db.immediate() {
+            db.exec("INSERT INTO t VALUES (1)")?
+            db.exec("INSERT INTO t VALUES (1)")?
+        }
+        assert outcome is .Err(_)
+        let st = db.prepare("SELECT count(*) FROM t")?
+        assert st.step()? && st.int(0) == 0
+        st.close()
+        db.close()
+    }
+}
+
+test "an absent database is an error, not a new file" {
+    provide { C } {
+        assert (try Db.open("/nonexistent/garret.db", false)) is .Err(_)
+    }
+}

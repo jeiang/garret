@@ -1,0 +1,18 @@
+/// Garret's servers in Blood: the Puller and the Pusher, over SQLite and S3.
+Package {
+    name: "garret"
+    src: "src"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "toml", source: .Blood, caps: [] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {
+        symbols: ["sqlite3_*", "memcpy", "strlen"]
+        common: Link { libs: ["sqlite3-static"] }
+    }
+}

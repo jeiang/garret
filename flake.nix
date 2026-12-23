@@ -166,6 +166,7 @@
             (python3.withPackages (ps: [ ps.pyjwt ps.cryptography ]))
             (callPackage ./nix/blood.nix { })
           ];
+          buildInputs = [ (pkgs.callPackage ./nix/sqlite-static.nix { }) ];
         };
       });
     };

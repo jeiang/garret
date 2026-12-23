@@ -1,0 +1,66 @@
+namespace config
+
+priv const PUSHER: str = """
+signing_key_files = ["/tmp/k"]
+db_path = "/tmp/x.db"
+[s3]
+bucket = "b"
+[[oidc]]
+issuer = "https://i.example"
+audience = "a"
+"""
+
+/// Asserts that `text` is refused with an error naming `key`.
+priv fn check_refused(text: str, key: str) {
+    match (try parse_pusher(text)) {
+        .Ok(_) => { assert "accepted" == key },
+        .Err(e) => { assert e.msg.contains(key) },
+    }
+}
+
+test "the defaults are the Rust servers' defaults" {
+    let p = parse_pusher(PUSHER)?
+    assert p.listen == "127.0.0.1:8080" && p.metrics_listen == "127.0.0.1:9091" && p.store_dir == "/nix/store"
+    assert p.limits.max_concurrent_uploads == 16 && p.limits.part_size == 16_777_216 && p.limits.max_in_flight_bytes == 268_435_456
+    assert p.gc is .None && p.orphan_grace_secs == 86400 && p.s3.path_style && !p.s3.sign_payload && p.s3.aws_region == "us-east-1"
+    let q = parse_puller("db_path = '/x'\n[s3]\nbucket = 'b'\n")?
+    assert q.presign_ttl_secs == 3600 && q.db_read_budget_ms == 250 && q.bump_debounce_secs == 86400 && q.browse_oidc is .None
+}
+
+test "unknown, misplaced and mistyped keys are refused" {
+    check_refused(PUSHER.replace("db_path", "database_path"), "db_path")
+    check_refused("$PUSHER\n[limits]\nadmin_socket = '/x'\n", "limits.admin_socket")
+    check_refused("typo = 1\n$PUSHER", "typo")
+    check_refused(PUSHER.replace("\"/tmp/x.db\"", "7"), "db_path must be a string")
+}
+
+test "values that would wedge the service are refused" {
+    check_refused("$PUSHER\n[limits]\npart_size = 5242879\n", "part_size")
+    check_refused("$PUSHER\n[limits]\nmax_concurrent_uploads = 0\n", "max_concurrent_uploads")
+    check_refused("$PUSHER\n[limits]\nmax_in_flight_bytes = 6000000\n", "max_in_flight_bytes")
+    check_refused("$PUSHER\n[gc]\nquota_bytes = 1\nhigh_watermark = 0.0\n", "high_watermark")
+    check_refused("$PUSHER\n[gc]\nquota_bytes = 1\nlow_watermark = nan\n", "low_watermark")
+    check_refused("$PUSHER\n[gc]\nquota_bytes = 1\nlow_watermark = 0.95\n", "low_watermark")
+    check_refused("$PUSHER\n[telemetry]\nsample_ratio = 1.1\n", "sample_ratio")
+    check_refused(PUSHER.replace("bucket = \"b\"", "bucket = \"b\"\naccess_key_id = 'id'"), "s3.secret_access_key")
+}
+
+test "issuers are validated at load" {
+    let start = PUSHER.find("[[oidc]]")?
+    check_refused(PUSHER[..start], "auth-disable")
+    check_refused(PUSHER.replace("\"a\"", "\"\""), "audience")
+    check_refused(PUSHER.replace("https://i.example", "http://i.example"), "must be https")
+    check_refused(PUSHER.replace("https://i.example", GITHUB_ISSUER), "github_owner_id")
+    let owned = PUSHER.replace("https://i.example", GITHUB_ISSUER)
+    assert parse_pusher("$owned\ngithub_owner_id = '1'\n")?.oidc.len() == 1
+    assert parse_pusher("${PUSHER.replace("https://i.example", "http://dev.test")}\njwks_url = '/etc/jwks.json'\n")?.oidc.len() == 1
+}
+
+test "remote URLs are https, or http on a loopback host" {
+    for url in ["https://id.example/jwks", "http://127.0.0.1:8080/jwks", "http://localhost/jwks", "http://[::1]/jwks"] {
+        assert (try check_remote_url(url)) is .Ok(_)
+    }
+    for url in ["http://id.example/jwks", "http://127.0.0.1.evil.example/jwks", "ftp://id.example/jwks", "http://127.0.0.1@evil.example/"] {
+        assert (try check_remote_url(url)) is .Err(_)
+    }
+}

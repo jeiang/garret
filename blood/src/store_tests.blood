@@ -1,0 +1,22 @@
+namespace garret
+
+test "nix base32 matches nix" {
+    // nix hash convert --hash-algo sha256 --to nix32 of sha256("")
+    let empty = std.crypto.sha256(b"")
+    assert nix_base32(empty) == "0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73"
+    assert is_nix_base32(b"0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73")
+    assert !is_nix_base32(b"e") && !is_nix_base32(b"u") && !is_nix_base32(b"A") && !is_nix_base32(b"/")
+}
+
+test "store_basename takes only what nix would accept" {
+    let hash = "0c0qjmj0kkfv0phkvz2mhxsd1hhz4zc1"
+    assert store_basename("/nix/store/$hash-hello-1.0", "/nix/store") == .Some("$hash-hello-1.0")
+    assert store_basename("/nix/store/$hash-", "/nix/store") is .None
+    assert store_basename("/nix/store/$hash", "/nix/store") is .None
+    assert store_basename("/nix/storex/$hash-hello", "/nix/store") is .None
+    assert store_basename("/nix/store/$hash-a/b", "/nix/store") is .None
+    assert store_basename("/nix/store/$hash-a\nSig: x", "/nix/store") is .None
+    assert store_basename("/nix/store/e${hash[1..]}-hello", "/nix/store") is .None
+    assert store_basename("/nix/store/$hash-${std.text.repeat("a", 211)}", "/nix/store") is .Some(_)
+    assert store_basename("/nix/store/$hash-${std.text.repeat("a", 212)}", "/nix/store") is .None
+}
