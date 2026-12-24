@@ -120,6 +120,9 @@ priv const PERMIT: u64 = 16_384
 /// until [[Budget.trim]].
 pub struct Budget {
     permits: std.sync.Semaphore
+    /// Held by the one upload waiting for permits, with the others behind it: the semaphore is not
+    /// fair, and small requests would keep passing a big one.
+    turn: std.sync.Semaphore
     total: u64
     chunks: Mutex<Vec<std.bytes.Bytes>>
     decoders: Mutex<Vec<std.compress.zstd.Decoder>>
@@ -128,13 +131,15 @@ pub struct Budget {
 /// The body of one part. It is linear, so every path gives its memory back.
 pub linear struct Buffer {
     chunks: Vec<std.bytes.Bytes>
+    /// How many of `chunks` have been checked, from the front.
+    checked: u64 = 0
     len: u64
     permits: u64
 }
 
 pub fn Budget.new(max_bytes: u64) -> Budget {
     let total = max_bytes / PERMIT
-    Budget { permits: std.sync.Semaphore.new(total), total, chunks: Mutex.new([]), decoders: Mutex.new([]) }
+    Budget { permits: std.sync.Semaphore.new(total), turn: std.sync.Semaphore.new(1), total, chunks: Mutex.new([]), decoders: Mutex.new([]) }
 }
 
 pub fn Budget.close(move b: Budget) {
@@ -143,18 +148,35 @@ pub fn Budget.close(move b: Budget) {
     let _ = Mutex.into_inner(move decoders)
 }
 
-/// Waits until `bytes` more fit in the budget. The memory itself is taken as the body arrives.
+/// A buffer for `bytes` more, once that much fits in the budget. The memory itself is taken as the
+/// body arrives.
 pub fn Budget.take(b: Budget, bytes: u64) -> Buffer needs { garret.Metrics, std.sys.Clock } {
-    let permits = std.num.min((bytes + PERMIT - 1) / PERMIT, b.total)
     let from = std.sys.Clock.now()
-    b.permits.acquire(permits)
-    garret.Metrics.observe(.BufferWait, std.sys.Clock.now() - from)
+    b.turn.with_permit(1) { b.permits.acquire(b.permits_for(bytes)) }
+    b.buffer(bytes, std.sys.Clock.now() - from)
+}
+
+/// The same, but `.None` instead of waiting.
+pub fn Budget.try_take(b: Budget, bytes: u64) -> Option<Buffer> needs { garret.Metrics } {
+    let taken = b.turn.try_with_permit(1) { b.permits.try_acquire(b.permits_for(bytes)) }
+    if taken == .Some(true) { .Some(b.buffer(bytes, 0)) } else { .None }
+}
+
+priv fn Budget.permits_for(b: Budget, bytes: u64) -> u64 { std.num.min((bytes + PERMIT - 1) / PERMIT, b.total) }
+
+priv fn Budget.buffer(b: Budget, bytes: u64, waited_ns: u64) -> Buffer needs { garret.Metrics } {
+    let permits = b.permits_for(bytes)
+    garret.Metrics.observe(.BufferWait, waited_ns)
     garret.Metrics.shift(.BufferBytes, (permits * PERMIT).to_i64())
     Buffer { chunks: [], len: 0, permits }
 }
 
 pub fn Budget.give(b: Budget, move buffer: Buffer) needs { garret.Metrics } {
     let Buffer { chunks, permits, .. } = move buffer
+    b.reclaim(chunks, permits)
+}
+
+pub fn Budget.reclaim(b: Budget, move chunks: Vec<std.bytes.Bytes>, permits: u64) needs { garret.Metrics } {
     b.chunks.with { mut spare =>
         for chunk in move chunks {
             chunk.clear()
@@ -175,9 +197,8 @@ pub fn Budget.decoder(b: Budget) -> std.compress.zstd.Decoder {
     b.decoders.with { mut spare => (try spare.pop()).ok() } ?? std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions.strict_window(std.u64.MAX, MAX_WINDOW))
 }
 
-/// Keeps a finished check's decoder, whose window is most of an upload's memory.
-pub fn Budget.keep(b: Budget, move check: Check) {
-    let Check { decoder, .. } = move check
+/// Keeps a decoder, whose window is most of an upload's memory.
+pub fn Budget.keep(b: Budget, move decoder: std.compress.zstd.Decoder) {
     decoder.reset()
     let held: Option<std.compress.zstd.Decoder> = .Some(decoder)
     b.decoders.with { mut spare => if std.mem.replace<Option<std.compress.zstd.Decoder>>(mut held, .None) is .Some(d) { spare.push(d) } }
@@ -193,174 +214,157 @@ pub fn Budget.trim(b: Budget) {
     let _ = std.mem.trim_heap()
 }
 
+/// A part's full buffer, held by its sender and by whoever still checks it. The last to drop it gives
+/// the memory back.
+pub struct Body {
+    chunks: std.sync.Shared<Vec<std.bytes.Bytes>>
+    permits: u64
+}
+
+priv fn drop_body(budget: Budget, move body: Body) needs { garret.Metrics } {
+    let Body { chunks, permits } = move body
+    chunks.release_with { move all => budget.reclaim(all, permits) }
+}
+
 /// One part on its way to S3, for a sender thread.
 pub linear struct Part {
     key: str
     upload_id: str
     number: u64
-    buffer: Buffer
-    back: std.sync.Sink<Sent>
+    body: Body
+    back: std.sync.Sink<Done>
 }
 
 /// Gives back what a part holds, unsent.
 priv fn drop_part(budget: Budget, move part: Part) needs { garret.Metrics } {
-    let Part { buffer, back, .. } = move part
-    budget.give(move buffer)
+    let Part { body, back, .. } = move part
+    drop_body(budget, move body)
     back.release()
 }
 
-/// What became of a part.
-pub struct Sent {
-    number: u64
-    etag: Result<str, s3.Error>
+/// What a multipart upload waits for.
+pub enum Done {
+    /// S3 has the part of that number, or refused it.
+    Sent { number: u64, etag: Result<str, s3.Error> },
+    /// A checker got to the end of a part, and gives the check back.
+    Checked { check: Vec<Check>, verdict: Result<(), Failure> },
 }
 
 /// Uploads parts until the channel closes. A part's memory goes back to the budget as soon as S3 has
-/// it, whether or not its upload is waiting for that.
+/// it and it is checked, whether or not its upload is waiting for that.
 priv fn send_parts(server: Server) needs { garret.Metrics, s3.Blobs } {
     while move (try server.parts.recv()) is .Ok(part) {
-        let Part { key, upload_id, number, buffer, back } = move part
-        let etag = try s3.Blobs.upload_part(key, upload_id, number, buffer.chunks)
-        server.budget.give(move buffer)
-        let _ = back.send(Sent { number, etag })
+        let Part { key, upload_id, number, body, back } = move part
+        let etag = body.chunks.with { chunks => try s3.Blobs.upload_part(key, upload_id, number, chunks) }
+        drop_body(server.budget, move body)
+        let _ = back.send(Done.Sent { number, etag })
         back.release()
     }
 }
 
-/// Most uploads whose NAR is checked on a thread of its own, a few chunks behind the one receiving
-/// it. With more running than this, or half the processors, a lane would only compete with them.
-priv const MAX_LANES: u64 = 4
-/// Smallest NAR worth a lane: checking a smaller one takes less than handing it over.
-priv const LANE_MIN: u64 = 1_048_576
-/// Chunks a lane may fall behind.
-priv const LANE_DEPTH: u64 = 8
+/// Most parts checked at once on threads of their own.
+priv const MAX_CHECKERS: u64 = 4
 
-/// A thread that checks one upload's NAR at a time.
-pub struct Lane {
-    steps: std.sync.Channel<Step>
-    /// One answer per chunk and one for the end, in order.
-    answers: std.sync.Channel<Checked>
-}
-
-pub enum Step {
-    Begin { check: Check },
-    Chunk { bytes: std.bytes.Bytes },
-    End,
-}
-
-pub enum Checked {
-    /// The chunk again, and why the NAR is refused if it is.
-    Chunk { bytes: std.bytes.Bytes, fault: Option<Failure> },
-    End { check: Check },
-}
-
-pub fn Lane.new() -> Lane { Lane { steps: std.sync.Channel.unbounded(), answers: std.sync.Channel.unbounded() } }
-pub fn Lane.close(move lane: Lane) {
-    let Lane { steps, answers } = move lane
-    steps.release()
-    answers.release()
-}
-
-/// Checks one upload after another until the lane closes.
-priv fn run_lane(lane: Lane) {
-    while move (try lane.steps.recv()) is .Ok(.Begin { check }) {
-        let fault: Option<Failure> = .None
-        while move (try lane.steps.recv()) is .Ok(.Chunk { bytes }) {
-            if fault is .None && (try feed(mut check, bytes)) is .Err(e) { fault = .Some(e.clone()) }
-            let _ = lane.answers.send(Checked.Chunk { bytes, fault: fault.clone() })
-        }
-        let _ = lane.answers.send(Checked.End { check })
-    }
-}
-
-/// How one upload's NAR is checked: here as it is read, or on a lane.
-priv struct Line {
-    /// The check, but nothing while a lane has it.
+/// What is left of a part to check, for a checker thread, while its upload goes on reading.
+pub linear struct Errand {
     check: Vec<Check>
-    lane: Option<u64>
-    /// Chunks the lane still has, and their bytes.
-    pending: u64 = 0
-    ahead: u64 = 0
+    body: Body
+    /// The chunk to go on from.
+    at: u64
+    back: std.sync.Sink<Done>
 }
 
-priv fn open_line(server: Server, move check: Check) -> Line {
-    if check.nar_size >= LANE_MIN && server.flights.uploads() <= server.lanes.len_linear() && server.free_lanes.try_recv() is .Ok(i) {
-        let _ = server.lanes[i].steps.send(Step.Begin { check })
-        return Line { check: [], lane: .Some(i) }
-    }
-    Line { check: [check], lane: .None }
+/// Gives back what an errand holds, undone.
+priv fn drop_errand(budget: Budget, move errand: Errand) needs { garret.Metrics } {
+    let Errand { body, back, .. } = move errand
+    drop_body(budget, move body)
+    back.release()
 }
 
-/// Gives a chunk to the lane.
-priv fn hand_over(server: Server, mut line: Line, i: u64, move bytes: std.bytes.Bytes) {
-    line.pending += 1
-    line.ahead += bytes.len()
-    let _ = server.lanes[i].steps.send(Step.Chunk { bytes })
-}
-
-/// Waits for the lane's oldest chunk and puts it behind the others in `into`.
-priv fn take_back(server: Server, mut line: Line, i: u64, mut into: Buffer) fails { Failure } {
-    if move (try server.lanes[i].answers.recv()) is .Ok(.Chunk { bytes, fault }) {
-        line.pending -= 1
-        line.ahead -= bytes.len()
-        into.len += bytes.len()
-        into.chunks.push(bytes)
-        if fault is .Some(f) { fail f.clone() }
+/// Runs errands until the channel closes.
+priv fn run_errands(server: Server) needs { garret.Metrics } {
+    while move (try server.errands.recv()) is .Ok(errand) {
+        let Errand { check, body, at, back } = move errand
+        let verdict = body.chunks.with { all => try { for i in at..all.len() { feed(mut check[0], all[i])? } } }
+        drop_body(server.budget, move body)
+        server.free_checkers.release(1)
+        let _ = back.send(Done.Checked { check, verdict })
+        back.release()
     }
 }
 
-/// Takes the check back from the lane, if one has it, and frees the lane.
-priv fn settle(server: Server, mut line: Line) {
-    let .Some(i) = line.lane else { return }
-    let _ = server.lanes[i].steps.send(Step.End)
-    while move (try server.lanes[i].answers.recv()) is .Ok(answer) {
-        if move answer is .End { check } {
-            line.check.push(check)
-            break
-        }
-    }
-    line.lane = .None
-    line.pending = 0
-    line.ahead = 0
-    let _ = server.free_lanes.send(i)
+/// An upload's check and what it has yet to get to: up to a part, because nobody can see a part before
+/// the upload is completed.
+pub struct Line {
+    /// Empty while a checker has it.
+    check: Vec<Check>
+    /// The part before the one being read, unless it is checked to its end or a checker has it.
+    part: Option<Body>
+    /// The chunk of `part` to go on from.
+    at: u64 = 0
+    /// Time the upload had nothing to do but the check.
+    waited_ns: u64 = 0
 }
 
-/// Reads the body into `into` until it holds `cap` bytes, checking as it goes: `true` once the body
-/// has ended.
+pub fn Line.new(move check: Check) -> Line { Line { check: [check], part: .None } }
+
+pub fn Line.close(move l: Line, server: Server) needs { garret.Metrics } {
+    let Line { check, part, .. } = move l
+    if move part is .Some(body) { drop_body(server.budget, move body) }
+    if move (try check.pop()) is .Ok(Check { decoder, .. }) { server.budget.keep(decoder) }
+}
+
+/// Checks one more chunk of the part: `false` if there is none.
+priv fn Line.step(mut l: Line, server: Server) -> bool needs { garret.Metrics } fails { Failure } {
+    let body = match move std.mem.replace<Option<Body>>(mut l.part, .None) { .Some(body) => body, .None => return false }
+    let at = l.at
+    let (checked, count) = body.chunks.with { all => (try feed(mut l.check[0], all[at]), all.len()) }
+    if at + 1 < count { l.follow(server, move body, at + 1) } else { drop_body(server.budget, move body) }
+    checked?
+    true
+}
+
+/// Goes on with a part, from its chunk `at`.
+priv fn Line.follow(mut l: Line, server: Server, move body: Body, at: u64) needs { garret.Metrics } {
+    if move std.mem.replace<Option<Body>>(mut l.part, .Some(body)) is .Some(old) { drop_body(server.budget, move old) }
+    l.at = at
+}
+
+/// Reads the body into `into` until it holds `cap` bytes: `true` once the body has ended. What has
+/// arrived is taken first, and the time spent waiting for more goes to the check.
 priv fn fill(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, mut into: Buffer, cap: u64, mut line: Line) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure }
+    needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure }
 {
     let ended = false
-    if line.lane is .Some(i) {
-        while !ended && into.len + line.ahead < cap {
-            let chunk = server.budget.chunk()
-            let room = std.num.min(CHUNK, cap - into.len - line.ahead)
-            while !ended && chunk.len() < room { ended = read_some(server, mut call, mut waiter, mut chunk, room - chunk.len())? == 0 }
-            if !chunk.is_empty() { hand_over(server, mut line, i, chunk) }
-            while line.pending > LANE_DEPTH { take_back(server, mut line, i, mut into)? }
+    while !ended && into.len < cap {
+        let chunk = server.budget.chunk()
+        let room = std.num.min(CHUNK, cap - into.len)
+        while !ended && chunk.len() < room {
+            let idle = line.part is .None && (line.check.is_empty() || into.checked == into.chunks.len())
+            match read_some(server, mut call, mut waiter, mut chunk, room - chunk.len(), idle)? {
+                .Some(got) => { ended = got == 0 },
+                .None => if !line.step(server)? {
+                    feed(mut line.check[0], into.chunks[into.checked])?
+                    into.checked += 1
+                },
+            }
         }
-        while line.pending > 0 { take_back(server, mut line, i, mut into)? }
-        return ended || call.body_done()
+        into.len += chunk.len()
+        into.chunks.push(chunk)
     }
-    while into.len < cap {
-        if into.chunks.is_empty() || into.chunks[into.chunks.len() - 1].len() == CHUNK { into.chunks.push(server.budget.chunk()) }
-        let last = into.chunks.len() - 1
-        let from = into.chunks[last].len()
-        let got = read_some(server, mut call, mut waiter, mut into.chunks[last], std.num.min(cap - into.len, CHUNK - from))?
-        if got == 0 { return true }
-        into.len += got
-        feed(mut line.check[0], into.chunks[last].view_range(from, from + got))?
-    }
-    call.body_done()
+    ended || call.body_done()
 }
 
-priv fn read_some(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, mut into: std.bytes.Bytes, max: u64) -> u64
+/// Appends what comes next of the body, at most `max` bytes, and answers how many: `0` once it has
+/// ended, `.None` if nothing is there and it may not `wait`.
+priv fn read_some(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, mut into: std.bytes.Bytes, max: u64, wait: bool) -> Option<u64>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure }
 {
-    let idle_secs = server.cfg.limits.body_idle_timeout_secs
-    call.read_body(mut waiter, mut into, max, idle_secs * 1_000_000_000) catch {
-        serve.BodyError.Stalled => fail Failure.ClientBody { why: "upload body stalled: nothing received for ${idle_secs}s" },
-        serve.BodyError.Broken { why } => fail Failure.ClientBody { why: "reading request body: $why" },
+    let idle_secs = if wait { server.cfg.limits.body_idle_timeout_secs } else { 0 }
+    match (try call.read_body(mut waiter, mut into, max, idle_secs * 1_000_000_000)) {
+        .Ok(n) => .Some(n),
+        .Err(.Stalled) => if wait { fail Failure.ClientBody { why: "upload body stalled: nothing received for ${idle_secs}s" } } else { .None },
+        .Err(.Broken { why }) => fail Failure.ClientBody { why: "reading request body: $why" },
     }
 }
 
@@ -378,7 +382,7 @@ priv fn read_preamble(server: Server, mut call: serve.Call, mut waiter: serve.Wa
                 return preamble
             }
         }
-        if read_some(server, mut call, mut waiter, mut rest, COMPRESSED_SLACK)? == 0 { fail Failure.Refused { why: "body ended before the preamble was complete" } }
+        if read_some(server, mut call, mut waiter, mut rest, COMPRESSED_SLACK, true)? == .Some(0) { fail Failure.Refused { why: "body ended before the preamble was complete" } }
     }
 }
 
@@ -392,16 +396,20 @@ priv fn store_nar(server: Server, mut call: serve.Call, mut waiter: serve.Waiter
     // NAR takes only what it can use of the budget.
     let room = std.num.min(bound + 1, server.cfg.limits.part_size)
     let buffer = server.budget.take(room)
-    let ended = try {
-        push_start(server, mut line, mut buffer, start)?
-        fill(server, mut call, mut waiter, mut buffer, room, mut line)?
-    }
+    // One read brought `start`, so it fits a chunk.
+    let chunk = server.budget.chunk()
+    chunk.push_bytes(start)
+    buffer.len = chunk.len()
+    buffer.chunks.push(chunk)
+    let ended = try fill(server, mut call, mut waiter, mut buffer, room, mut line)
     if ended == .Ok(false) { return store_multipart(server, mut call, mut waiter, key, move buffer, mut line)? }
     let size = buffer.len
     let stored = try {
         let _ = ended?
-        settle(server, mut line)
+        let from = std.sys.Clock.now()
+        for i in buffer.checked..buffer.chunks.len() { feed(mut line.check[0], buffer.chunks[i])? }
         finish(mut line.check[0])?
+        line.waited_ns += std.sys.Clock.now() - from
         s3.Blobs.put(key, buffer.chunks) catch { e => fail Failure.Storage { why: e.msg } }
     }
     server.budget.give(move buffer)
@@ -409,83 +417,117 @@ priv fn store_nar(server: Server, mut call: serve.Call, mut waiter: serve.Waiter
     size
 }
 
-/// Puts what arrived with the preamble in front of the body. One read brought it, so it fits a chunk.
-priv fn push_start(server: Server, mut line: Line, mut into: Buffer, start: std.bytes.Bytes) fails { Failure } {
-    let chunk = server.budget.chunk()
-    chunk.push_bytes(start)
-    if line.lane is .Some(i) { return hand_over(server, mut line, i, chunk) }
-    into.len = chunk.len()
-    into.chunks.push(chunk)
-    feed(mut line.check[0], start)?
-}
-
 /// An open multipart upload and its parts under way.
 priv struct Multipart {
     key: str
     upload_id: str
-    done: std.sync.Channel<Sent>
+    done: std.sync.Channel<Done>
     /// Held for the upload's life: a channel closes with its last sink.
-    back: std.sync.Sink<Sent>
+    back: std.sync.Sink<Done>
     /// By part number; `""` until S3 has the part.
     etags: Vec<str> = []
     in_flight: u64 = 0
-    /// The first part that failed.
-    fault: Option<str> = .None
+    /// The first thing that went wrong with a part.
+    fault: Option<Failure> = .None
     waited_ns: u64 = 0
 }
 
-/// Hands a part to a sender.
-priv fn Multipart.send(mut m: Multipart, server: Server, move buffer: Buffer) needs { garret.Metrics } {
+priv fn Multipart.blame(mut m: Multipart, move fault: Failure) { if m.fault is .None { m.fault = .Some(fault) } }
+
+/// Hands a part to a sender, and what is left of its check to a checker if one is free, or else to the
+/// upload itself.
+priv fn Multipart.send(mut m: Multipart, server: Server, move buffer: Buffer, mut line: Line) needs { garret.Metrics } {
+    let Buffer { chunks, checked, permits, .. } = move buffer
+    let left = checked < chunks.len()
+    let body = Body { chunks: std.sync.Shared.new(chunks), permits }
+    // Only a closed channel refuses, and both stay open while anything serves.
+    if left {
+        let same = Body { chunks: body.chunks.share(), permits }
+        if server.free_checkers.try_acquire_one() {
+            let errand = Errand { check: std.mem.take(mut line.check), body: move same, at: checked, back: m.back.share() }
+            if move server.errands.send(move errand) is .Err(refused) {
+                match move refused { .Full { item } | .Closed { item } => drop_errand(server.budget, move item) }
+                m.blame(Failure.Internal { why: "the server is stopping" })
+            }
+        } else { line.follow(server, move same, checked) }
+    }
     m.etags.push("")
     m.in_flight += 1
-    let part = Part { key: m.key.clone(), upload_id: m.upload_id.clone(), number: m.etags.len(), buffer, back: m.back.share() }
+    let part = Part { key: m.key.clone(), upload_id: m.upload_id.clone(), number: m.etags.len(), body, back: m.back.share() }
     if move server.parts.send(move part) is .Err(refused) {
-        // Only a closed channel refuses, and it stays open while anything serves.
         match move refused { .Full { item } | .Closed { item } => drop_part(server.budget, move item) }
         m.in_flight -= 1
-        m.fault = .Some("the server is stopping")
+        m.blame(Failure.Internal { why: "the server is stopping" })
     }
 }
 
-/// Waits for one part to finish.
-priv fn Multipart.collect(mut m: Multipart) needs { std.sys.Clock } {
+/// Takes one answer, waiting for it if none is there.
+priv fn Multipart.collect(mut m: Multipart, mut line: Line) fails { Failure } {
+    let answer = m.done.recv() catch { _ => fail Failure.Internal { why: "nothing answers this upload" } }
+    match move answer {
+        .Sent { number, etag } => {
+            m.in_flight -= 1
+            match etag {
+                .Ok(tag) => { m.etags[number - 1] = tag.clone() },
+                .Err(e) => m.blame(Failure.Storage { why: e.msg.clone() }),
+            }
+        },
+        .Checked { check, verdict } => {
+            line.check = check
+            if verdict is .Err(why) { m.blame(why.clone()) }
+        },
+    }
+}
+
+/// Waits until fewer than `limit` parts are in flight, checking meanwhile.
+priv fn Multipart.wait(mut m: Multipart, server: Server, mut line: Line, limit: u64) needs { garret.Metrics, std.sys.Clock } fails { Failure } {
     let from = std.sys.Clock.now()
-    let sent = try m.done.recv()
+    while m.in_flight >= limit { if !line.step(server)? { m.collect(mut line)? } }
     m.waited_ns += std.sys.Clock.now() - from
-    m.in_flight -= 1
-    match sent {
-        .Ok(Sent { number, etag: .Ok(tag) }) => { m.etags[number - 1] = tag.clone() },
-        .Ok(Sent { etag: .Err(e), .. }) => if m.fault is .None { m.fault = .Some(e.msg.clone()) },
-        .Err(_) => if m.fault is .None { m.fault = .Some("the part senders are gone") },
-    }
+    if m.fault is .Some(why) { fail why.clone() }
 }
 
-/// Reads and sends the rest of the parts, and answers the size of them all; `first` is full. A part is never buffered before it may be
-/// sent, so one NAR holds at most `max_parts_in_flight` of them.
+/// Waits until the parts handed over are checked.
+priv fn Multipart.catch_up(mut m: Multipart, server: Server, mut line: Line) needs { garret.Metrics, std.sys.Clock } fails { Failure } {
+    let from = std.sys.Clock.now()
+    while line.check.is_empty() && m.fault is .None { m.collect(mut line)? }
+    if m.fault is .Some(why) { fail why.clone() }
+    while line.step(server)? {}
+    line.waited_ns += std.sys.Clock.now() - from
+}
+
+/// Sends `first`, which is full, then reads and sends the rest, and answers the size of it all. A part
+/// is never buffered before it may be sent, so one NAR holds at most `max_parts_in_flight` of them, and
+/// one more that S3 has but the check has not got to.
 priv fn send_all(server: Server, mut call: serve.Call, mut waiter: serve.Waiter, mut m: Multipart, move first: Buffer, mut line: Line) -> u64
     needs { garret.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure }
 {
+    let part_size = server.cfg.limits.part_size
     let size = first.len
-    m.send(server, move first)
+    m.send(server, move first, mut line)
     let ended = false
     while !ended {
-        while m.in_flight >= server.cfg.limits.max_parts_in_flight { m.collect() }
-        if m.fault is .Some(why) { fail Failure.Storage { why: why.clone() } }
-        let buffer = server.budget.take(server.cfg.limits.part_size)
-        let filled = try fill(server, mut call, mut waiter, mut buffer, server.cfg.limits.part_size, mut line)
-        size += buffer.len
-        let checked = try {
-            ended = filled?
-            if ended {
-                settle(server, mut line)
-                finish(mut line.check[0])?
-            }
+        m.wait(server, mut line, server.cfg.limits.max_parts_in_flight)?
+        let buffer = match move server.budget.try_take(part_size) {
+            .Some(buffer) => buffer,
+            .None => {
+                // Uploads that wait for memory while holding some would wait for each other.
+                m.catch_up(server, mut line)?
+                server.budget.take(part_size)
+            },
         }
-        if checked is .Ok(_) && buffer.len > 0 { m.send(server, move buffer) } else { server.budget.give(move buffer) }
-        checked?
+        let filled = try {
+            let last = fill(server, mut call, mut waiter, mut buffer, part_size, mut line)?
+            m.catch_up(server, mut line)?
+            last
+        }
+        size += buffer.len
+        if filled is .Ok(_) && buffer.len > 0 { m.send(server, move buffer, mut line) } else { server.budget.give(move buffer) }
+        ended = filled?
     }
-    while m.in_flight > 0 { m.collect() }
-    if m.fault is .Some(why) { fail Failure.Storage { why: why.clone() } }
+    m.catch_up(server, mut line)?
+    finish(mut line.check[0])?
+    m.wait(server, mut line, 1)?
     size
 }
 
@@ -498,7 +540,7 @@ priv fn store_multipart(server: Server, mut call: serve.Call, mut waiter: serve.
             fail Failure.Storage { why: e.msg }
         },
     }
-    let done: std.sync.Channel<Sent> = std.sync.Channel.unbounded()
+    let done: std.sync.Channel<Done> = std.sync.Channel.unbounded()
     let m = Multipart { key: key.clone(), upload_id, back: done.sink(), done }
     let stored = try {
         let size = send_all(server, mut call, mut waiter, mut m, move first, mut line)?
@@ -507,7 +549,7 @@ priv fn store_multipart(server: Server, mut call: serve.Call, mut waiter: serve.
     }
     if stored is .Err(_) {
         // Parts already sent finish first: one landing after the abort would bring back what it freed.
-        while m.in_flight > 0 { m.collect() }
+        while m.in_flight > 0 && (try m.collect(mut line)) is .Ok(_) {}
         garret.Metrics.add(.MultipartAborted, 1)
         if (try s3.Blobs.abort_multipart(key, m.upload_id)) is .Err(e) { std.Log.error("aborting the multipart upload also failed: ${e.msg}") }
     }

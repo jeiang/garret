@@ -36,6 +36,7 @@ pub enum Count {
     @std.Name(text: "garret_upload_slot_milliseconds_total") SlotMs,
     @std.Name(text: "garret_upload_client_wait_milliseconds_total") ClientWaitMs,
     @std.Name(text: "garret_upload_s3_part_wait_milliseconds_total") PartWaitMs,
+    @std.Name(text: "garret_upload_verify_wait_milliseconds_total") VerifyWaitMs,
     @std.Name(text: "garret_s3_puts_total") S3Puts,
     @std.Name(text: "garret_s3_put_failures_total") S3PutFailures,
     @std.Name(text: "garret_s3_bytes_uploaded_total") S3Bytes,

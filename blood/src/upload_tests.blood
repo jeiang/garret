@@ -74,6 +74,30 @@ test "a bomb stops at its claim and a wide window is refused" {
     assert verdict([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x70, 0x01, 0x00, 0x00], hash_of(b""), 0).starts_with("NAR is not a valid zstd stream")
 }
 
+test "a big request for memory is not overtaken by small ones" {
+    provide { std.sys.Host, garret.Metrics.Null, std.tasks.PoolTasks } {
+        let budget = Budget.new(4 * PERMIT)
+        let held = budget.take(PERMIT)
+        let overtaken = scope {
+            let shared: view Budget = budget
+            let big = fork {
+                let buffer = shared.take(4 * PERMIT)
+                shared.give(move buffer)
+            }
+            // Long enough for the big one to be waiting. Were it not, nothing would be overtaken.
+            std.sys.Clock.sleep(std.time.millis(50))
+            let small = budget.try_take(PERMIT)
+            let taken = small is .Some(_)
+            if move small is .Some(buffer) { budget.give(move buffer) }
+            budget.give(move held)
+            big.join_ok()
+            taken
+        }
+        budget.close()
+        assert !overtaken
+    }
+}
+
 priv fn claim(path: str, refs: [str], move deriver: Option<str>, move ca: Option<str>) -> Preamble {
     Preamble { store_path: path.clone(), nar_hash: "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=", nar_size: 7, references: std.slice.to_vec(refs), deriver, ca }
 }
@@ -100,8 +124,8 @@ test "a preamble that could put anything unsigned into a narinfo is refused" {
 }
 
 /// Uploads `body` as a NAR claimed to be `hash` and `size`, and answers what the bucket was asked, or
-/// the failure. Parts are 1 MiB; `lanes` threads check them.
-priv fn stored(move body: Vec<u8>, declared: u64, hash: str, size: u64, lanes: u64) -> Vec<str>
+/// the failure. Parts are 1 MiB; `checkers` threads check them.
+priv fn stored(move body: Vec<u8>, declared: u64, hash: str, size: u64, checkers: u64) -> Vec<str>
     needs { sqlite.C, garret.Metrics, std.sys.Host, std.sys.Unix, std.tasks.Tasks, std.Log } fails { config.Error, sqlite.Error, std.sys.IoError }
 {
     let cfg = config.parse_pusher(TOML)?
@@ -111,7 +135,7 @@ priv fn stored(move body: Vec<u8>, declared: u64, hash: str, size: u64, lanes: u
     let conn = db.connect(":memory:", true)?
     defer conn.close()
     let (near, far) = std.sys.Unix.pair_nonblocking()?
-    let server = new_server(cfg, [], conn, lanes)
+    let server = new_server(cfg, [], conn, checkers)
     let bucket = std.sync.Shared.new_mutex(s3.Held {})
     // The client has gone after what it sent.
     std.sys.Net.close_quiet(move far)
@@ -122,12 +146,12 @@ priv fn stored(move body: Vec<u8>, declared: u64, hash: str, size: u64, lanes: u
     let outcome = provide { s3.Blobs.Fake(bucket.share()) } {
         scope {
             let sending = fork { send_parts(server) }
-            let checking = fork { std.tasks.parallel_for(server.lanes.len_linear()) { i => run_lane(server.lanes[i]) } }
-            let line = open_line(server, new_check(server.budget, hash, size))
+            let checking = fork { std.tasks.parallel_for(checkers) { _ => run_errands(server) } }
+            let line = Line.new(new_check(server.budget, hash, size))
             let result = try store_nar(server, mut call, mut waiter, "nar/x.nar.zst", std.bytes.Bytes.new(), max_compressed(size), mut line)
-            settle(server, mut line)
+            line.close(server)
             server.parts.close()
-            for i in 0..server.lanes.len_linear() { server.lanes[i].steps.close() }
+            server.errands.close()
             sending.join_ok()
             checking.join_ok()
             result
@@ -156,18 +180,17 @@ priv fn summary(calls: Vec<str>) -> str {
     "${std.text.join(parts, ", ")} | ${std.text.join(out, ", ")}"
 }
 
-test "a big NAR is stored in parts, checked here or on a lane" {
+test "a big NAR is stored in parts and completed only once it has been checked" {
     provide { std.sys.Host, sqlite.C, garret.Metrics.Null, std.Log.Null, std.tasks.PoolTasks } {
         let nar = noise(2_600_000)
         let packed = std.compress.zstd.compress(nar)
-        let last = packed.len() - 2 * 1_048_576
-        for lanes in [0u64, 1u64] {
-            assert summary(stored(packed.clone(), packed.len(), hash_of(nar), nar.len(), lanes)?) == "part 1 1048576, part 2 1048576, part 3 $last | create, complete tag1,tag2,tag3, stored ${packed.len()}"
+        let parts = "part 1 1048576, part 2 1048576, part 3 ${packed.len() - 2 * 1_048_576}"
+        for checkers in [0u64, 1u64] {
+            assert summary(stored(packed.clone(), packed.len(), hash_of(nar), nar.len(), checkers)?) == "$parts | create, complete tag1,tag2,tag3, stored ${packed.len()}"
             // Forged: the parts already sent land first, then the upload is aborted, and nothing is completed.
-            let forged = summary(stored(packed.clone(), packed.len(), hash_of(b"else"), nar.len(), lanes)?)
-            assert forged.starts_with("part 1 1048576, part 2 1048576 | create, abort id, refused: NarHash is")
+            assert summary(stored(packed.clone(), packed.len(), hash_of(b"else"), nar.len(), checkers)?).starts_with("$parts | create, abort id, refused: NarHash is")
             // The client goes away mid-body.
-            assert summary(stored(std.slice.to_vec(packed.view_of()[..2_000_000]), packed.len(), hash_of(nar), nar.len(), lanes)?).starts_with("part 1 1048576 | create, abort id, client: reading request body")
+            assert summary(stored(std.slice.to_vec(packed.view_of()[..2_000_000]), packed.len(), hash_of(nar), nar.len(), checkers)?).starts_with("part 1 1048576 | create, abort id, client: reading request body")
         }
     }
 }

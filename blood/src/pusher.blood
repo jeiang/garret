@@ -17,34 +17,27 @@ pub struct Server {
     slots: std.sync.Semaphore
     budget: Budget
     parts: std.sync.Channel<Part>
-    lanes: Vec<Lane>
-    /// The lanes no upload is using.
-    free_lanes: std.sync.Channel<u64>
+    errands: std.sync.Channel<Errand>
+    /// One permit per checker thread with nothing to do.
+    free_checkers: std.sync.Semaphore
     /// Held for a whole eviction pass: each counts down from its own reading of the usage.
     gc_pass: std.sync.Semaphore
 }
 
-/// A Pusher with nothing under way. `lanes` is how many threads will check NARs for it.
-priv fn new_server(cfg: config.Pusher, keys: Vec<narinfo.Key>, conn: sqlite.Db, lanes: u64) -> Server {
-    let made = Vec.new_linear<Lane>()
-    let free_lanes: std.sync.Channel<u64> = std.sync.Channel.unbounded()
-    for i in 0..lanes {
-        made.push_linear(Lane.new())
-        let _ = free_lanes.send(i)
-    }
+/// A Pusher with nothing under way, for `checkers` checker threads.
+priv fn new_server(cfg: config.Pusher, keys: Vec<narinfo.Key>, conn: sqlite.Db, checkers: u64) -> Server {
     Server {
         cfg: cfg.clone(), keys: keys.clone(), verifier: oidc.Verifier.new(cfg.oidc), flights: inflight.InFlight.new(),
         conn: conn.clone(), db_gate: std.sync.Semaphore.new(1), gc_pass: std.sync.Semaphore.new(1),
         slots: std.sync.Semaphore.new(cfg.limits.max_concurrent_uploads), budget: Budget.new(cfg.limits.max_in_flight_bytes),
-        parts: std.sync.Channel.unbounded(), lanes: made, free_lanes,
+        parts: std.sync.Channel.unbounded(), errands: std.sync.Channel.unbounded(), free_checkers: std.sync.Semaphore.new(checkers),
     }
 }
 
 pub fn Server.close(move s: Server) needs { garret.Metrics } {
-    let Server { verifier, flights, parts, budget, lanes, free_lanes, .. } = move s
+    let Server { verifier, flights, parts, errands, budget, .. } = move s
     parts.close_drain { move part => drop_part(budget, move part) }
-    Vec.drain_with(move lanes) { move lane => lane.close() }
-    free_lanes.release()
+    errands.close_drain { move errand => drop_errand(budget, move errand) }
     budget.close()
     verifier.close()
     flights.close()
@@ -314,10 +307,10 @@ priv fn store_object(server: Server, mut call: serve.Call, mut waiter: serve.Wai
     let start = std.bytes.Bytes.new()
     let preamble = read_preamble(server, mut call, mut waiter, mut start)?
     let object = claimed_object(hash, preamble, server.cfg.store_dir, subject)?
-    let line = open_line(server, new_check(server.budget, object.nar_hash, object.nar_size.to_u64()))
+    let line = Line.new(new_check(server.budget, object.nar_hash, object.nar_size.to_u64()))
     let stored = try store_nar(server, mut call, mut waiter, garret.blob_key(hash), start, max_compressed(object.nar_size.to_u64()), mut line)
-    settle(server, mut line)
-    if move (try line.check.pop()) is .Ok(check) { server.budget.keep(move check) }
+    garret.Metrics.add(.VerifyWaitMs, line.waited_ns / 1_000_000)
+    line.close(server)
     let size = stored?
     object.file_size = size.to_i64()
     object.sigs = narinfo.sign(object, server.cfg.store_dir, server.keys)
@@ -376,8 +369,9 @@ priv fn start() needs { std.sys.Host, std.sys.Unix, std.os.Libc, garret.Sys, sql
     if (try conn.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(e) { std.Log.warn("startup WAL checkpoint failed: ${e.msg}") }
     let storage = s3.Storage.new(cfg.s3, bucket)?
     // One processor has nothing to gain from a second thread.
-    let server = new_server(cfg, keys, conn, std.num.min(std.tasks.Tasks.width() / 2, MAX_LANES))
-    run(move server, move storage, serve.Doors { public, internal: .Some(internal), stop, drain_ns: DRAIN_NS }, admin)
+    let checkers = std.num.min(std.tasks.Tasks.width() / 2, MAX_CHECKERS)
+    let server = new_server(cfg, keys, conn, checkers)
+    run(move server, move storage, checkers, serve.Doors { public, internal: .Some(internal), stop, drain_ns: DRAIN_NS }, admin)
 }
 
 priv fn read_key(file: str) -> narinfo.Key needs { std.sys.Fs } fails { config.Error } {
@@ -389,7 +383,7 @@ priv fn read_key(file: str) -> narinfo.Key needs { std.sys.Fs } fails { config.E
 }
 
 /// Serves until the stop signal, drains, and ends the process.
-priv fn run(move server: Server, move storage: s3.Storage, doors: serve.Doors, admin: Option<std.os.Fd>)
+priv fn run(move server: Server, move storage: s3.Storage, checkers: u64, doors: serve.Doors, admin: Option<std.os.Fd>)
     needs { sqlite.C, garret.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, std.Log }
 {
     let limits = server.cfg.limits
@@ -413,7 +407,7 @@ priv fn run(move server: Server, move storage: s3.Storage, doors: serve.Doors, a
                     }
                 }
                 let sending = fork { std.tasks.parallel_for(senders) { _ => send_parts(server) } }
-                let checking = fork { std.tasks.parallel_for(server.lanes.len_linear()) { i => run_lane(server.lanes[i]) } }
+                let checking = fork { std.tasks.parallel_for(checkers) { _ => run_errands(server) } }
                 let ticking = fork { background(server) }
                 let sweeping = fork { sweep_forever(server) }
                 let commanding = fork { if admin is .Some(listener) { std.tasks.parallel_for(ADMINS) { _ => serve_admin(server, listener) } } }
