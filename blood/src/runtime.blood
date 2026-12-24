@@ -6,6 +6,7 @@ pub shareable extern service Sys {
     fn exit(code: i32) = "exit";
     fn chmod(@ptr path: [u8], mode: u32) -> i32 = "chmod";
     fn sendto(fd: i32, bytes: [u8], flags: i32, @ptr addr: [u8], len: u32) -> i64 fails { std.os.Errno } = "sendto";
+    @target(os: "linux") fn mallopt(param: i32, value: i32) -> i32 = "mallopt";
 }
 
 /// Logs lines of `<time> <LEVEL> <message>` to stdout, from `min` up. Spans are not recorded.
@@ -52,6 +53,22 @@ pub fn log_safe(text: str) -> str {
 pub fn die(msg: str) needs { Sys, std.Log } {
     std.Log.error(msg)
     Sys.exit(1)
+}
+
+/// Freed memory from this size up goes back to the system. Smaller frees stay in the heap for reuse.
+priv const HEAP_KEEPS: i32 = 131_072
+
+/// Makes glibc give freed memory back. Blood's runtime tells it to keep up to 64 MiB in each thread's
+/// heap, which with this many threads adds up. Must run before any thread starts.
+pub fn give_memory_back() needs { Sys } {
+    if std.os.target_os() == 0 {
+        // The runtime does that once, at the first allocation this large: it must not come later.
+        let first = std.bytes.Bytes.with_capacity(HEAP_KEEPS.to_u64())
+        first.push_byte(0)
+        // M_MMAP_THRESHOLD and M_TRIM_THRESHOLD
+        let _ = Sys.mallopt(-3, HEAP_KEEPS)
+        let _ = Sys.mallopt(-1, HEAP_KEEPS)
+    }
 }
 
 /// The text of the config file named by the first argument.

@@ -347,6 +347,7 @@ priv fn abort_the_rest(server: Server) needs { garret.Metrics, s3.Blobs, std.sys
 
 /// Sets everything up that can fail, then serves until SIGTERM or SIGINT.
 priv fn start() needs { std.sys.Host, std.sys.Unix, std.os.Libc, garret.Sys, sqlite.C, std.tasks.Tasks, std.Log } fails { config.Error, sqlite.Error, std.sys.IoError } {
+    garret.give_memory_back()
     let cfg = config.parse_pusher(garret.read_config("pusher")?)?
     if cfg.telemetry { std.Log.warn("[telemetry] is not supported: no spans are exported") }
     if cfg.gc is .None { std.Log.warn("no [gc] section: the cache is unbounded and will never evict") }
