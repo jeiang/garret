@@ -65,3 +65,68 @@ test "a drain waits for uploads, not deletes, and gives up at its deadline" {
         holding(f, "a", .Upload) { assert !f.drain(std.sys.Clock.now() + 1) }?
     }
 }
+
+/// One path as the database and S3 see it.
+priv struct Stored {
+    row: bool
+    blob: bool
+}
+
+/// Changes one of the two, and lets the other task run before and after.
+priv fn step(world: std.sync.Shared<Mutex<Stored>>, change: |mut Stored| -> () from { change }) needs { std.tasks.Tasks } {
+    std.tasks.fiber_yield()
+    world.with_mutex(change)
+    std.tasks.fiber_yield()
+}
+
+/// What GC does: the row goes first, then the Blob.
+priv fn evict(f: InFlight, world: std.sync.Shared<Mutex<Stored>>) needs { std.tasks.Tasks } {
+    if move (try f.claim_delete("a")) is .Ok(claim) {
+        step(world) { mut w => w.row = false }
+        step(world) { mut w => w.blob = false }
+        f.release(move claim)
+    }
+}
+
+/// What a push does, retrying as the client would: the Blob goes first, then the row.
+priv fn push(f: InFlight, world: std.sync.Shared<Mutex<Stored>>) needs { std.tasks.Tasks } {
+    while true {
+        std.tasks.fiber_yield()
+        let claim = match move (try f.claim("a")) { .Ok(c) => c, .Err(_) => continue }
+        let held = world.with_mutex { mut w => w.row }
+        if !held {
+            step(world) { mut w => w.blob = true }
+            step(world) { mut w => w.row = true }
+        }
+        f.release(move claim)
+        return
+    }
+}
+
+/// Runs both at once in the order `schedule` picks, and answers what is left.
+priv fn race(schedule: u64) -> Stored {
+    std.tasks.fiber_seed(schedule)
+    provide { std.tasks.Tasks.Deterministic } {
+        let f = InFlight.new()
+        let world = std.sync.Shared.new_mutex(Stored { row: true, blob: true })
+        scope {
+            let flights: view InFlight = f
+            let evicting = fork { evict(flights, world) }
+            let pushing = fork { push(flights, world) }
+            evicting.join_ok()
+            pushing.join_ok()
+        }
+        f.close()
+        let left = world.with_mutex { mut w => Stored { row: w.row, blob: w.blob } }
+        world.release_mutex()
+        left
+    }
+}
+
+test "no order of a push and an eviction leaves a row without its blob" (seed: u64) {
+    // One order in twenty shows a claim released too early, so a few are not enough.
+    for n in 0..250 {
+        let left = race(seed * 250 + n)
+        assert !left.row || left.blob
+    }
+}
