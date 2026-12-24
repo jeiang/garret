@@ -73,14 +73,14 @@ priv struct Stored {
 }
 
 /// Changes one of the two, and lets the other task run before and after.
-priv fn step(world: std.sync.Shared<Mutex<Stored>>, change: |mut Stored| -> () from { change }) needs { std.tasks.Tasks } {
+priv fn step(world: std.sync.Shared<Mutex<Stored>>, change: |mut Stored| -> () from { change }) {
     std.tasks.fiber_yield()
     world.with_mutex(change)
     std.tasks.fiber_yield()
 }
 
 /// What GC does: the row goes first, then the Blob.
-priv fn evict(f: InFlight, world: std.sync.Shared<Mutex<Stored>>) needs { std.tasks.Tasks } {
+priv fn evict(f: InFlight, world: std.sync.Shared<Mutex<Stored>>) {
     if move (try f.claim_delete("a")) is .Ok(claim) {
         step(world) { mut w => w.row = false }
         step(world) { mut w => w.blob = false }
@@ -89,7 +89,7 @@ priv fn evict(f: InFlight, world: std.sync.Shared<Mutex<Stored>>) needs { std.ta
 }
 
 /// What a push does, retrying as the client would: the Blob goes first, then the row.
-priv fn push(f: InFlight, world: std.sync.Shared<Mutex<Stored>>) needs { std.tasks.Tasks } {
+priv fn push(f: InFlight, world: std.sync.Shared<Mutex<Stored>>) {
     while true {
         std.tasks.fiber_yield()
         let claim = match move (try f.claim("a")) { .Ok(c) => c, .Err(_) => continue }

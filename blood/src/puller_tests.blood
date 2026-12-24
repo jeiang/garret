@@ -1,0 +1,126 @@
+namespace puller
+
+priv const TOML: str = """
+db_path = "unused"
+db_read_budget_ms = 100
+[s3]
+bucket = "b"
+endpoint_url = "http://s3.example"
+access_key_id = "id"
+secret_access_key = "secret"
+"""
+
+/// Runs `body` against a Puller over a fresh database, given with a connection that may write to it.
+priv fn with_server(body: (Server, sqlite.Db) -> () from { body } fails E)
+    needs { sqlite.C, std.sys.Fs, std.sys.Env } fails { config.Error, sqlite.Error, std.sys.IoError, E }
+{
+    std.test.with_temp_dir("garret") { dir =>
+        let cfg = config.parse_puller(TOML)?
+        cfg.db_path = "$dir/garret.sqlite"
+        let bucket = s3.Bucket.new(cfg.s3, "id", "secret")?
+        let conn = db.connect(cfg.db_path, true)?
+        defer conn.close()
+        db.migrate(conn)?
+        let server = Server { cfg, bucket, ready: Atomic.new(true), bumps: Mutex.new(Set.new()), probe: Probe { running: std.sync.Semaphore.new(1), at_ns: Atomic.new(0), ok: Atomic.new(false) }, stopping: std.sync.WaitFlag.new() }
+        defer server.close()
+        body(server, conn)?
+    }?
+}
+
+/// The reply to `request`, such as `GET /nix-cache-info`.
+priv fn ask(server: Server, mut seat: Seat, request: str) -> str needs { sqlite.C, garret.Metrics, std.sys.Clock, std.sys.Fs, std.Log } {
+    let rx = std.bytes.of_str("$request HTTP/1.1\r\nHost: x\r\n\r\n")
+    let scan: u64 = 0
+    let reply = serve.Reply {}
+    if http.next_head(rx, mut scan, http.ConnLimits { max_head: 65_536, max_headers: 100 }) is .Whole { head, .. } {
+        reply.head_only = head.method is .Head
+        let _ = respond(server, mut seat, rx, head, false, mut reply)
+    }
+    reply.tx.to_str() ?? "not text"
+}
+
+priv fn new_seat(server: Server) -> Seat { Seat { presigner: s3.Presigner.new(server.bucket, 60) } }
+priv fn end_seat(move seat: Seat) needs { sqlite.C } { if move seat.reader is .Some(reader) { reader.close() } }
+
+test "a narinfo holds the fields nix reads, and a NAR is a redirect to S3" {
+    provide { std.sys.Host, sqlite.C, garret.Metrics.Null, std.Log.Null } {
+        with_server() { server, conn =>
+            let (a, b) = (db.h("a"), db.h("b"))
+            db.insert_object(conn, db.Object { deriver: .Some("$b-thing.drv"), sigs: ["k:c2ln"], ..db.fixture("a", ["c", "b"]) }, 1)?
+            let seat = new_seat(server)
+            let narinfo = ask(server, mut seat, "GET /$a.narinfo")
+            let body = "StorePath: /nix/store/$a-thing\nURL: nar/$a.nar.zst\nCompression: zstd\nFileSize: 5\nNarHash: sha256:x\nNarSize: 10\nReferences: $b-dep ${db.h("c")}-dep\nDeriver: $b-thing.drv\nSig: k:c2ln\n"
+            assert narinfo.starts_with("HTTP/1.1 200") && narinfo.ends_with("\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+            assert ask(server, mut seat, "HEAD /$a.narinfo").ends_with("\r\nContent-Length: ${body.len()}\r\n\r\n")
+            let nar = ask(server, mut seat, "GET /nar/$a.nar.zst")
+            assert nar.starts_with("HTTP/1.1 307") && nar.contains("\r\nLocation: http://s3.example/b/nar/$a.nar.zst?X-Amz-")
+            for gone in ["/$b.narinfo", "/nar/$b.nar.zst"] { assert ask(server, mut seat, "GET $gone").starts_with("HTTP/1.1 404") }
+            assert ask(server, mut seat, "PUT /$a.narinfo").starts_with("HTTP/1.1 405")
+            // An unsigned narinfo must never stand in for a row that cannot be read.
+            conn.exec("UPDATE objects SET sigs = 'not json'")?
+            assert ask(server, mut seat, "GET /$a.narinfo").starts_with("HTTP/1.1 404")
+            end_seat(move seat)
+        }?
+    }
+}
+
+test "junk names are not found and not counted as misses" {
+    provide { std.sys.Host, sqlite.C, garret.Metrics.Live(garret.Cells.new(1)), std.Log.Null } {
+        with_server() { server, _conn =>
+            let seat = new_seat(server)
+            for path in ["/favicon.ico", "/x.narinfo", "/${std.text.repeat("e", 32)}.narinfo", "/nar/${db.h("a")}.nar", "/nar/", "/", "/a/b"] { assert ask(server, mut seat, "GET $path").starts_with("HTTP/1.1 404") }
+            let _ = ask(server, mut seat, "GET /${db.h("a")}.narinfo")
+            let out = std.bytes.Bytes.new()
+            garret.Metrics.render(mut out)
+            assert out.to_str()?.contains("\ngarret_narinfo_requests_total{outcome=\"miss\"} 1\n")
+            end_seat(move seat)
+        }?
+    }
+}
+
+test "after a read that ran out of time, reads pause for one budget" {
+    provide { std.sys.Host, sqlite.C, garret.Metrics.Null, std.Log.Null } {
+        with_server() { server, conn =>
+            db.insert_object(conn, db.fixture("a", []), 1)?
+            let seat = new_seat(server)
+            let request = "GET /${db.h("a")}.narinfo"
+            // Any other failure is that one request's alone.
+            let _ = degrade(server, mut seat, sqlite.Error { code: 11, msg: "malformed" })
+            assert ask(server, mut seat, request).starts_with("HTTP/1.1 200")
+            let _ = degrade(server, mut seat, sqlite.Error { code: 5, msg: "locked" })
+            for _ in 0..3 { assert ask(server, mut seat, request).starts_with("HTTP/1.1 404") }
+            std.sys.Clock.sleep(std.time.millis(server.cfg.db_read_budget_ms.to_i64()))
+            assert ask(server, mut seat, request).starts_with("HTTP/1.1 200")
+            end_seat(move seat)
+        }?
+    }
+}
+
+test "a hit on a stale object queues one bump, on a fresh one none" {
+    provide { std.sys.Host, sqlite.C, garret.Metrics.Null, std.Log.Null } {
+        with_server() { server, conn =>
+            db.insert_object(conn, db.fixture("a", []), 1)?
+            db.insert_object(conn, db.fixture("b", []), garret.unix_now())?
+            let (seat, other) = (new_seat(server), new_seat(server))
+            for c in ["a", "b", "a"] {
+                let _ = ask(server, mut seat, "GET /${db.h(c)}.narinfo")
+                let _ = ask(server, mut other, "GET /${db.h(c)}.narinfo")
+            }
+            assert server.bumps.with { mut pending => pending.len() == 1 && pending.contains_str(db.h("a")) }
+            end_seat(move seat)
+            end_seat(move other)
+        }?
+    }
+}
+
+test "until the database is there, clients are told to come back" {
+    provide { std.sys.Host, sqlite.C, garret.Metrics.Null, std.Log.Null } {
+        with_server() { server, _conn =>
+            server.ready.store(false, .Release)
+            let seat = new_seat(server)
+            for path in ["/ready", "/${db.h("a")}.narinfo", "/nar/${db.h("a")}.nar.zst"] { assert ask(server, mut seat, "GET $path").starts_with("HTTP/1.1 503") }
+            assert ask(server, mut seat, "GET /nix-cache-info").contains("StoreDir: /nix/store\n")
+            end_seat(move seat)
+        }?
+    }
+}

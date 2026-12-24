@@ -8,7 +8,7 @@ pub struct Held {
     pub page: u64 = 1000
     /// Every change asked for, in order.
     pub calls: Vec<str> = []
-    /// Deletes fail, and leave everything as it was.
+    /// Puts and deletes fail, and leave everything as it was.
     pub broken: bool = false
 }
 
@@ -31,10 +31,12 @@ priv fn page_of(h: Held, mut at: Lister) -> Option<Vec<Blob>> {
 
 pub layer Blobs.Fake(move held: std.sync.Shared<Mutex<Held>>): Blobs needs { std.sys.Clock } {
     fn put(key: str, body: [std.bytes.Bytes]) fails { Error } {
-        held.with_mutex { mut h =>
+        let broken = held.with_mutex { mut h =>
             h.calls.push("put $key ${len_of(body)}")
-            h.put(hash_of(key) ?? key, 0, len_of(body).to_i64())
+            if !h.broken { h.put(hash_of(key) ?? key, 0, len_of(body).to_i64()) }
+            h.broken
         }
+        if broken { fail Error { msg: "the bucket is broken" } }
     }
     fn create_multipart(key: str) -> str fails { Error } {
         held.with_mutex { mut h => h.calls.push("create $key") }
@@ -60,7 +62,7 @@ pub layer Blobs.Fake(move held: std.sync.Shared<Mutex<Held>>): Blobs needs { std
             }
             h.broken
         }
-        if broken { fail Error { msg: "deletes are broken" } }
+        if broken { fail Error { msg: "the bucket is broken" } }
     }
     fn next_page(mut at: Lister) -> Option<Vec<Blob>> fails { Error } { held.with_mutex { mut h => page_of(h, mut at) } }
     fn pending() -> Vec<Pending> fails { Error } { held.with_mutex { mut h => h.pending.clone() } }

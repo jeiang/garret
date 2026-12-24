@@ -1,0 +1,103 @@
+namespace pusher
+
+/// What a client sends for `hash`: the preamble's length, the preamble, and the compressed NAR.
+priv fn push_body(hash: str, nar: [u8], nar_hash: str) -> std.bytes.Bytes {
+    let preamble = std.json.encode(Preamble { store_path: "$STORE/$hash-thing", nar_hash: nar_hash.clone(), nar_size: nar.len().to_i64(), references: [], deriver: .None, ca: .None })
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(preamble.len().to_u32())
+    out.push_str(preamble)
+    out.push_bytes(std.compress.zstd.compress(nar))
+    out
+}
+
+/// The reply `answer` builds to a request with this body.
+priv fn reply_to(body: [u8], answer: (mut serve.Call, mut serve.Waiter) -> u16 from { answer }) -> str
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+{
+    let waiter = serve.Waiter { poller: std.sys.Poll.open()? }
+    defer { let _ = try std.sys.Poll.close(mut waiter.poller) }
+    let call = new_call(body, .Some(body.len()))?
+    let _ = answer(mut call, mut waiter)
+    let reply = call.reply.tx.to_str() ?? "not text"
+    end_call(move call)
+    reply
+}
+
+priv fn send(t: Rig, hash: str, body: [u8]) -> str needs { sqlite.C, garret.Metrics, s3.Blobs, std.sys.Host, std.sys.Unix, std.Log } {
+    reply_to(body) { mut call, mut waiter => upload(t.server, mut call, mut waiter, hash, "i#me") } catch { e => "$e" }
+}
+
+test "an upload is answered by what its path is doing" {
+    provide { std.sys.Host, sqlite.C, garret.Metrics.Null, std.Log.Null } {
+        let t = Rig.new()?
+        defer t.close()
+        provide { s3.Blobs.Fake(t.bucket.share()) } {
+            t.server.keys = [narinfo.Key.parse("k:${std.enc.base64_str([9u8; 64], .Standard)}")?]
+            let (a, nar) = (db.h("a"), std.bytes.of_str("some nar"))
+            let body = push_body(a, nar, hash_of(nar))
+            assert send(t, "no-hash", body).starts_with("HTTP/1.1 400")
+
+            // Held by a delete, by another upload, by a repair, or by too many others: come back later.
+            let held = try t.server.flights.claim_delete(a)
+            let deleting = send(t, a, body)
+            if move held is .Ok(claim) { t.server.flights.release(move claim) }
+            assert deleting.starts_with("HTTP/1.1 503") && deleting.contains("\r\nRetry-After: 1\r\n")
+            let busy = try t.server.flights.claim(a)
+            let uploading = send(t, a, body)
+            if move busy is .Ok(claim) { t.server.flights.release(move claim) }
+            assert uploading.starts_with("HTTP/1.1 200") && uploading.ends_with("{\"status\":\"in-progress\"}")
+            let quiescing = t.server.flights.quiesced() { send(t, a, body) }
+            assert quiescing.starts_with("HTTP/1.1 503") && quiescing.contains("\r\nRetry-After: 1\r\n")
+            assert t.server.slots.try_acquire(t.server.cfg.limits.max_concurrent_uploads)
+            let shed = send(t, a, body)
+            t.server.slots.release(t.server.cfg.limits.max_concurrent_uploads)
+            assert shed.starts_with("HTTP/1.1 429") && shed.contains("\r\nRetry-After: 1\r\n")
+
+            // A forgery is told why; a broken bucket is the log's business.
+            let forged = send(t, a, push_body(a, nar, hash_of(b"else")))
+            assert forged.starts_with("HTTP/1.1 400") && forged.contains("NarHash is ")
+            assert t.bucket.with_mutex { mut h => h.calls.is_empty() }
+            t.bucket.with_mutex { mut h => h.broken = true }
+            let failed = send(t, a, body)
+            t.bucket.with_mutex { mut h => h.broken = false }
+            assert failed.starts_with("HTTP/1.1 500") && failed.contains("internal error (id ") && !failed.contains("bucket")
+            assert rows(t)? == "" && blobs(t) == ""
+
+            assert send(t, a, body).starts_with("HTTP/1.1 201")
+            let object = db.get_object(t.server.conn, a)? ?? db.fixture("z", [])
+            assert object.pushed_by == .Some("i#me") && narinfo.verify(object, STORE, t.server.keys) && blobs(t) == "a"
+            let again = send(t, a, body)
+            assert again.starts_with("HTTP/1.1 200") && again.ends_with("{\"status\":\"exists\"}")
+            assert t.server.flights.uploads() == 0 && t.server.slots.available_permits() == t.server.cfg.limits.max_concurrent_uploads
+        }
+    }
+}
+
+test "negotiation lists what is missing, and refuses anything but a list" {
+    provide { std.sys.Host, sqlite.C, garret.Metrics.Null, std.Log.Null } {
+        let t = Rig.new()?
+        defer t.close()
+        db.insert_object(t.server.conn, db.fixture("a", []), 1)?
+        let list = "[\"${db.h("a")}\",\"${db.h("b")}\"]"
+        let answer = reply_to(std.bytes.of_str(list)) { mut call, mut waiter => negotiate(t.server, mut call, mut waiter) }?
+        assert answer.starts_with("HTTP/1.1 200") && answer.ends_with("[\"${db.h("b")}\"]")
+        for wrong in ["", "{}", "[1]", list[..20].clone()] { assert reply_to(std.bytes.of_str(wrong)) { mut call, mut waiter => negotiate(t.server, mut call, mut waiter) }?.starts_with("HTTP/1.1 400") }
+    }
+}
+
+test "a signing key that others can read is refused, through a link as well" {
+    provide { std.sys.Host, garret.Sys } {
+        std.test.with_temp_dir("garret") { dir =>
+            let (key, link) = ("$dir/key", "$dir/link")
+            std.sys.Fs.write(key, std.bytes.of_str("test-1:${std.enc.base64_str([9u8; 64], .Standard)}"))?
+            std.sys.Fs.symlink(key, link)?
+            garret.restrict(key)?
+            for file in [key.clone(), link.clone()] { assert read_key(file)?.public_key().starts_with("test-1:") }
+            assert garret.Sys.chmod(std.bytes.of_str("$key\0"), 0o640) == 0
+            for file in [key, link] {
+                let why = match (try read_key(file)) { .Ok(_) => "", .Err(e) => e.msg.clone() }
+                assert why.contains("chmod 0400 $file")
+            }
+        }?
+    }
+}

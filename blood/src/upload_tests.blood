@@ -123,47 +123,96 @@ test "a preamble that could put anything unsigned into a narinfo is refused" {
     assert refused(claim(good, [], .None, .Some("fixed:r:sha256:x\nSig: forged:AAAA")))
 }
 
-/// Uploads `body` as a NAR claimed to be `hash` and `size`, and answers what the bucket was asked, or
-/// the failure. Parts are 1 MiB; `checkers` threads check them.
-priv fn stored(move body: Vec<u8>, declared: u64, hash: str, size: u64, checkers: u64) -> Vec<str>
+/// A request whose client has sent `body` and gone. `declared` is the length it announced, or `.None`
+/// for chunked encoding.
+pub fn new_call(body: [u8], declared: Option<u64>) -> serve.Call needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let (near, far) = std.sys.Unix.pair_nonblocking()?
+    std.sys.Net.close_quiet(move far)
+    call_on(move near, body, declared)
+}
+
+priv fn call_on(move fd: std.os.Fd, body: [u8], declared: Option<u64>) -> serve.Call {
+    let none = std.bytes.Span { off: 0, len: 0 }
+    serve.Call {
+        fd, rx: std.bytes.Bytes.from_vec(std.slice.to_vec(body)), head: http.RequestHead { method: .Put, target: none, path_len: 0, minor: 1, headers: none, header_count: 0, content_length: declared ?? 0, chunked: declared is .None, keep_alive: true },
+        head_bytes: std.bytes.Bytes.new(), body: match declared { .Some(n) => .Sized(n), .None => .Chunked(http.ChunkedDecoder.new()) }, wants_continue: false, reply: serve.Reply {},
+    }
+}
+
+pub fn end_call(move call: serve.Call) needs { std.sys.Net } {
+    let serve.Call { fd, .. } = move call
+    std.sys.Net.close_quiet(move fd)
+}
+
+test "a client that stops sending is given up on" {
+    provide { std.sys.Host } {
+        let waiter = serve.Waiter { poller: std.sys.Poll.open()? }
+        defer { let _ = try std.sys.Poll.close(mut waiter.poller) }
+        let (near, client) = std.sys.Unix.pair_nonblocking()?
+        let call = call_on(move near, b"abc", .Some(10))
+        let got = std.bytes.Bytes.new()
+        let first = try call.read_body(mut waiter, mut got, 10, 1_000_000)
+        let second = try call.read_body(mut waiter, mut got, 10, 1_000_000)
+        std.sys.Net.close_quiet(move client)
+        let third = try call.read_body(mut waiter, mut got, 10, 1_000_000)
+        end_call(move call)
+        assert first == .Ok(3) && second == .Err(.Stalled) && third is .Err(.Broken { .. })
+    }
+}
+
+/// Runs `body` with threads that send parts and `checkers` that check them.
+pub fn with_threads<R>(server: Server, checkers: u64, body: () -> R from { body }) -> R needs { garret.Metrics, s3.Blobs, std.tasks.Tasks } {
+    scope {
+        let sending = fork { send_parts(server) }
+        let checking = fork { std.tasks.parallel_for(checkers) { _ => run_errands(server) } }
+        let result = body()
+        server.parts.close()
+        server.errands.close()
+        sending.join_ok()
+        checking.join_ok()
+        result
+    }
+}
+
+/// Uploads the call's body as a NAR claimed to be `hash` and `size`: `stored <bytes>`, or why not.
+priv fn store_one(server: Server, move call: serve.Call, hash: str, size: u64) -> str
+    needs { garret.Metrics, s3.Blobs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log }
+{
+    let waiter = match (try std.sys.Poll.open()) { .Ok(poller) => serve.Waiter { poller }, .Err(_) => {
+        end_call(move call)
+        return "no poller"
+    } }
+    defer { let _ = try std.sys.Poll.close(mut waiter.poller) }
+    let line = Line.new(new_check(server.budget, hash, size))
+    let outcome = try store_nar(server, mut call, mut waiter, "nar/x.nar.zst", std.bytes.Bytes.new(), max_compressed(size), mut line)
+    line.close(server)
+    end_call(move call)
+    match outcome { .Ok(n) => "stored $n", .Err(.Refused { why }) => "refused: $why", .Err(.ClientBody { why }) => "client: $why", .Err(.Storage { why }) => "storage: $why", .Err(.Internal { why }) => "internal: $why" }
+}
+
+/// Uploads one NAR to a Pusher of its own, and answers what the bucket was asked, then the outcome. Parts are 1 MiB; `checkers` threads check them.
+priv fn stored(body: [u8], declared: Option<u64>, hash: str, size: u64, checkers: u64) -> Vec<str>
     needs { sqlite.C, garret.Metrics, std.sys.Host, std.sys.Unix, std.tasks.Tasks, std.Log } fails { config.Error, sqlite.Error, std.sys.IoError }
 {
     let cfg = config.parse_pusher(TOML)?
     cfg.limits = config.Limits { part_size: 1_048_576, max_parts_in_flight: 2, max_in_flight_bytes: 4_194_304 }
-    let waiter = serve.Waiter { poller: std.sys.Poll.open()? }
-    defer { let _ = try std.sys.Poll.close(mut waiter.poller) }
     let conn = db.connect(":memory:", true)?
     defer conn.close()
-    let (near, far) = std.sys.Unix.pair_nonblocking()?
+    let call = new_call(body, declared)?
     let server = new_server(cfg, [], conn, checkers)
     let bucket = std.sync.Shared.new_mutex(s3.Held {})
-    // The client has gone after what it sent.
-    std.sys.Net.close_quiet(move far)
-    let call = serve.Call {
-        fd: near, rx: std.bytes.Bytes.from_vec(body), head: http.RequestHead { method: .Put, target: std.bytes.Span { off: 0, len: 0 }, path_len: 0, minor: 1, headers: std.bytes.Span { off: 0, len: 0 }, header_count: 0, content_length: declared, chunked: false, keep_alive: true },
-        head_bytes: std.bytes.Bytes.new(), body: .Sized(declared), wants_continue: false, reply: serve.Reply {},
-    }
+    let held = Option<serve.Call>.Some(call)
     let outcome = provide { s3.Blobs.Fake(bucket.share()) } {
-        scope {
-            let sending = fork { send_parts(server) }
-            let checking = fork { std.tasks.parallel_for(checkers) { _ => run_errands(server) } }
-            let line = Line.new(new_check(server.budget, hash, size))
-            let result = try store_nar(server, mut call, mut waiter, "nar/x.nar.zst", std.bytes.Bytes.new(), max_compressed(size), mut line)
-            line.close(server)
-            server.parts.close()
-            server.errands.close()
-            sending.join_ok()
-            checking.join_ok()
-            result
+        with_threads(server, checkers) {
+            match move std.mem.replace<Option<serve.Call>>(mut held, .None) { .Some(c) => store_one(server, move c, hash, size), .None => "" }
         }
     }
-    let serve.Call { fd, .. } = move call
-    std.sys.Net.close_quiet(move fd)
+    if move held is .Some(c) { end_call(move c) }
     let free = server.budget.permits.available_permits() == server.budget.total
     server.close()
     let calls = bucket.with_mutex { mut h => h.calls.clone() }
     bucket.release_mutex()
-    calls.push(match outcome { .Ok(n) => "stored $n", .Err(.Refused { why }) => "refused: $why", .Err(.ClientBody { why }) => "client: $why", .Err(.Storage { why }) => "storage: $why", .Err(.Internal { why }) => "internal: $why" })
+    calls.push(outcome)
     if !free { calls.push("budget leaked") }
     calls
 }
@@ -184,13 +233,18 @@ test "a big NAR is stored in parts and completed only once it has been checked" 
     provide { std.sys.Host, sqlite.C, garret.Metrics.Null, std.Log.Null, std.tasks.PoolTasks } {
         let nar = noise(2_600_000)
         let packed = std.compress.zstd.compress(nar)
+        let whole = Option<u64>.Some(packed.len())
         let parts = "part 1 1048576, part 2 1048576, part 3 ${packed.len() - 2 * 1_048_576}"
+        let trailing = packed.clone()
+        for _ in 0..100 { trailing.push(1) }
         for checkers in [0u64, 1u64] {
-            assert summary(stored(packed.clone(), packed.len(), hash_of(nar), nar.len(), checkers)?) == "$parts | create, complete tag1,tag2,tag3, stored ${packed.len()}"
+            assert summary(stored(packed, whole, hash_of(nar), nar.len(), checkers)?) == "$parts | create, complete tag1,tag2,tag3, stored ${packed.len()}"
             // Forged: the parts already sent land first, then the upload is aborted, and nothing is completed.
-            assert summary(stored(packed.clone(), packed.len(), hash_of(b"else"), nar.len(), checkers)?).starts_with("$parts | create, abort id, refused: NarHash is")
+            assert summary(stored(packed, whole, hash_of(b"else"), nar.len(), checkers)?).starts_with("$parts | create, abort id, refused: NarHash is")
+            // The whole NAR, right in size and hash, but with something behind it that is not zstd.
+            assert summary(stored(trailing, .Some(trailing.len()), hash_of(nar), nar.len(), checkers)?).contains(" | create, abort id, refused: NAR is not a valid zstd stream")
             // The client goes away mid-body.
-            assert summary(stored(std.slice.to_vec(packed.view_of()[..2_000_000]), packed.len(), hash_of(nar), nar.len(), checkers)?).starts_with("part 1 1048576 | create, abort id, client: reading request body")
+            assert summary(stored(packed.view_of()[..2_000_000], whole, hash_of(nar), nar.len(), checkers)?).starts_with("part 1 1048576 | create, abort id, client: reading request body")
         }
     }
 }
@@ -199,7 +253,64 @@ test "a small NAR is one request, and nothing is asked for a refused one" {
     provide { std.sys.Host, sqlite.C, garret.Metrics.Null, std.Log.Null, std.tasks.PoolTasks } {
         let nar = std.bytes.of_str("tiny")
         let packed = std.compress.zstd.compress(nar)
-        assert summary(stored(packed.clone(), packed.len(), hash_of(nar), 4, 0)?) == " | put ${packed.len()}, stored ${packed.len()}"
-        assert summary(stored(packed.clone(), packed.len(), hash_of(b"else"), 4, 0)?).starts_with(" | refused: NarHash is")
+        let whole = Option<u64>.Some(packed.len())
+        assert summary(stored(packed, whole, hash_of(nar), 4, 0)?) == " | put ${packed.len()}, stored ${packed.len()}"
+        assert summary(stored(packed, whole, hash_of(b"else"), 4, 0)?).starts_with(" | refused: NarHash is")
+    }
+}
+
+test "a body that ends exactly with a part makes no empty one, sized or chunked" {
+    provide { std.sys.Host, sqlite.C, garret.Metrics.Null, std.Log.Null, std.tasks.PoolTasks } {
+        // A skippable frame pads the body to two parts to the byte.
+        let nar = noise(2_077_152)
+        let body = std.bytes.Bytes.from_vec(std.compress.zstd.compress(nar))
+        let pad = 2 * 1_048_576 - body.len() - 8
+        body.push_u32_le(0x184D_2A50)
+        body.push_u32_le(pad.to_u32())
+        body.resize(2 * 1_048_576, 0)
+        // Claimed large enough for the padding to stay inside the zstd bound.
+        let wanted = "part 1 1048576, part 2 1048576 | create, complete tag1,tag2, stored 2097152"
+        let chunked = std.bytes.Bytes.new()
+        chunked.push_str("${std.text.fmt_hex_u64(body.len(), 1)}\r\n")
+        chunked.push_bytes(body)
+        chunked.push_str("\r\n0\r\n\r\n")
+        assert pad < COMPRESSED_SLACK
+        assert summary(stored(body, .Some(body.len()), hash_of(nar), nar.len(), 0)?) == wanted
+        assert summary(stored(chunked, .None, hash_of(nar), nar.len(), 0)?) == wanted
+    }
+}
+
+test "uploads that want more memory than there is still finish" {
+    provide { std.sys.Host, sqlite.C, garret.Metrics.Null, std.Log.Null, std.tasks.PoolTasks } {
+        let nar = noise(2_600_000)
+        let packed = std.compress.zstd.compress(nar)
+        // Six uploads of three parts each, with room for two parts between them.
+        let cfg = config.parse_pusher(TOML)?
+        cfg.limits = config.Limits { part_size: 1_048_576, max_parts_in_flight: 4, max_in_flight_bytes: 2_097_152 }
+        let conn = db.connect(":memory:", true)?
+        defer conn.close()
+        for checkers in [0u64, 2u64] {
+            let server = new_server(cfg, [], conn, checkers)
+            let bucket = std.sync.Shared.new_mutex(s3.Held {})
+            let finished: Atomic<u64> = Atomic.new(0)
+            let calls: std.sync.Channel<serve.Call> = std.sync.Channel.unbounded()
+            for _ in 0..6 {
+                let sent = match move (try new_call(packed, .Some(packed.len()))) { .Ok(call) => calls.send(move call), .Err(_) => continue }
+                if move sent is .Err(refused) { match move refused { .Full { item } | .Closed { item } => end_call(move item) } }
+            }
+            provide { s3.Blobs.Fake(bucket.share()) } {
+                with_threads(server, checkers) {
+                    std.tasks.parallel_for(6) { _ =>
+                        if move calls.try_recv() is .Ok(call) {
+                            if store_one(server, move call, hash_of(nar), nar.len()) == "stored ${packed.len()}" { let _ = finished.fetch_add(1, .AcqRel) }
+                        }
+                    }
+                }
+            }
+            calls.close_drain { move call => end_call(move call) }
+            server.close()
+            bucket.release_mutex()
+            assert finished.load(.Acquire) == 6
+        }
     }
 }
