@@ -47,14 +47,21 @@ priv fn serve_admin(server: Server, listener: std.os.Fd)
     defer { let _ = try std.sys.Poll.close(mut waiter.poller) }
     while true {
         if !waiter.ready(listener, .Readable, std.sys.Clock.now() + ADMIN_IDLE_NS)? { continue }
-        // Threads share the C library, but not `std.sys.Unix`. The other task may have been faster.
-        if move (try std.os.unix_accept(listener)) is .Ok(fd) {
-            let talked = try {
-                std.sys.Net.set_nonblocking(fd, false)?
-                converse(server, fd, mut waiter)?
-            }
-            if talked is .Err(e) { std.Log.warn("admin connection failed: $e") }
-            std.sys.Net.close_quiet(move fd)
+        // Threads share the C library, but not `std.sys.Unix`.
+        match move (try std.os.unix_accept(listener)) {
+            .Ok(fd) => {
+                let talked = try {
+                    std.sys.Net.set_nonblocking(fd, false)?
+                    converse(server, fd, mut waiter)?
+                }
+                if talked is .Err(e) { std.Log.warn("admin connection failed: $e") }
+                std.sys.Net.close_quiet(move fd)
+            },
+            // On EAGAIN the other task was faster. Anything else lasts, and asking again at once would spin.
+            .Err(e) => if e.name() != "EAGAIN" {
+                std.Log.warn("admin socket: $e")
+                std.sys.Clock.sleep(std.time.millis(200))
+            },
         }
     }
 }
