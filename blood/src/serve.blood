@@ -412,7 +412,7 @@ pub struct Waiter {
 }
 
 /// Waits until `fd` is ready for `want`: `false` once `deadline` has passed.
-priv fn Waiter.ready(mut w: Waiter, fd: std.os.Fd, want: std.sys.InterestFlag, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+pub fn Waiter.ready(mut w: Waiter, fd: std.os.Fd, want: std.sys.InterestFlag, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     std.sys.Poll.register_fd(mut w.poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(want))?
     let outcome = try http.poll.wait_until(mut w.poller, mut w.events, .Some(deadline))
     std.sys.Poll.deregister_fd(mut w.poller, fd.borrow())?

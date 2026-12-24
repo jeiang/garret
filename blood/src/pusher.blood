@@ -43,9 +43,9 @@ pub fn Server.close(move s: Server) needs { garret.Metrics } {
     flights.close()
 }
 
-/// Uploads that can run at once whatever the config allows, because each holds a thread and the
-/// runtime starts at most 256.
-priv const MAX_UPLOADS: u64 = 192
+/// Threads beside those of uploads, part senders and checkers: the event loop, GC, the sweep, the admin
+/// tasks, and a few for the runtime.
+priv const OTHER_THREADS: u64 = 12
 /// Workers beyond the upload slots, so other requests are answered while every slot is taken.
 priv const SPARE_WORKERS: u64 = 4
 priv const MAX_SENDERS: u64 = 16
@@ -338,15 +338,22 @@ priv fn abort_the_rest(server: Server) needs { s3.Blobs, std.sys.Clock, std.Log 
     std.Log.error("multiparts still open: left to the orphan sweep")
 }
 
+/// One sender per part the budget has room for, up to a limit.
+priv fn sender_threads(limits: config.Limits) -> u64 { std.num.min(limits.max_in_flight_bytes / limits.part_size, MAX_SENDERS) }
+
 /// Sets everything up that can fail, then serves until SIGTERM or SIGINT.
 priv fn start() needs { std.sys.Host, std.sys.Unix, std.os.Libc, garret.Sys, sqlite.C, std.tasks.Tasks, std.Log } fails { config.Error, sqlite.Error, std.sys.IoError } {
     garret.give_memory_back()
     let cfg = config.parse_pusher(garret.read_config("pusher")?)?
     if cfg.telemetry { std.Log.warn("[telemetry] is not supported: no spans are exported") }
     if cfg.gc is .None { std.Log.warn("no [gc] section: the cache is unbounded and will never evict") }
-    if cfg.limits.max_concurrent_uploads > MAX_UPLOADS {
-        std.Log.warn("limits.max_concurrent_uploads: running at most $MAX_UPLOADS at once")
-        cfg.limits.max_concurrent_uploads = MAX_UPLOADS
+    // Each of these holds a thread, and the host says how many there may be.
+    let (senders, checkers) = (sender_threads(cfg.limits), std.num.min(std.tasks.Tasks.width() / 2, MAX_CHECKERS))
+    let most = std.tasks.Tasks.carrier_limit().saturating_sub(SPARE_WORKERS + senders + checkers + OTHER_THREADS)
+    if most == 0 { fail config.Error { msg: "this host allows too few threads (${std.tasks.Tasks.carrier_limit()}) to take uploads" } }
+    if cfg.limits.max_concurrent_uploads > most {
+        std.Log.warn("limits.max_concurrent_uploads: running at most $most at once, one thread each")
+        cfg.limits.max_concurrent_uploads = most
     }
     let keys: Vec<narinfo.Key> = []
     for file in cfg.signing_key_files { keys.push(read_key(file)?) }
@@ -368,8 +375,6 @@ priv fn start() needs { std.sys.Host, std.sys.Unix, std.os.Libc, garret.Sys, sql
     db.migrate(conn)?
     if (try conn.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(e) { std.Log.warn("startup WAL checkpoint failed: ${e.msg}") }
     let storage = s3.Storage.new(cfg.s3, bucket)?
-    // One processor has nothing to gain from a second thread.
-    let checkers = std.num.min(std.tasks.Tasks.width() / 2, MAX_CHECKERS)
     let server = new_server(cfg, keys, conn, checkers)
     run(move server, move storage, checkers, serve.Doors { public, internal: .Some(internal), stop, drain_ns: DRAIN_NS }, admin)
 }
@@ -397,7 +402,6 @@ priv fn run(move server: Server, move storage: s3.Storage, checkers: u64, doors:
     let limits = server.cfg.limits
     let workers = limits.max_concurrent_uploads + SPARE_WORKERS
     let slots = limits.max_in_flight_bytes / limits.part_size
-    let senders = std.num.min(slots, MAX_SENDERS)
     let document = discovery(server.cfg, server.keys)
     let jobs: std.sync.Channel<serve.Job> = std.sync.Channel.unbounded()
     provide { garret.Metrics.Live(garret.Cells.new(METRIC_SHARDS)) } {
@@ -410,15 +414,18 @@ priv fn run(move server: Server, move storage: s3.Storage, checkers: u64, doors:
             garret.notify_ready()
             scope {
                 let answering = fork {
-                    std.tasks.parallel_for(workers) { _ =>
-                        if (try serve.work(jobs) { mut call, mut waiter => answer(server, mut call, mut waiter) }) is .Err(e) { garret.die("worker failed: $e") }
+                    // One `parallel_for` runs 64 at once, and the rest only after those.
+                    std.tasks.parallel_for((workers + 63) / 64) { group =>
+                        std.tasks.parallel_for(std.num.min(64, workers - group * 64)) { _ =>
+                            if (try serve.work(jobs) { mut call, mut waiter => answer(server, mut call, mut waiter) }) is .Err(e) { garret.die("worker failed: $e") }
+                        }
                     }
                 }
-                let sending = fork { std.tasks.parallel_for(senders) { _ => send_parts(server) } }
+                let sending = fork { std.tasks.parallel_for(sender_threads(limits)) { _ => send_parts(server) } }
                 let checking = fork { std.tasks.parallel_for(checkers) { _ => run_errands(server) } }
                 let ticking = fork { background(server) }
                 let sweeping = fork { sweep_forever(server) }
-                let commanding = fork { if admin is .Some(listener) { std.tasks.parallel_for(ADMINS) { _ => serve_admin(server, listener) } } }
+                let commanding = fork { if admin is .Some(listener) { std.tasks.parallel_for(ADMINS) { _ => if (try serve_admin(server, listener)) is .Err(e) { std.Log.error("the admin socket is closed: $e") } } } }
                 let served = try serve.run(doors, jobs) { rx, head, internal, mut reply => respond(document, rx, head, internal, mut reply) }
                 if served is .Err(e) { garret.die("event loop failed: $e") }
                 if server.flights.uploads() > 0 { abort_the_rest(server) }

@@ -6,6 +6,8 @@ namespace pusher
 /// Requests answered at once, so a long repair does not hold up a status check.
 priv const ADMINS: u64 = 2
 priv const MAX_LINE: u64 = 16_777_216
+/// How long a client may take to send its request.
+priv const ADMIN_IDLE_NS: u64 = 30_000_000_000
 /// How long a quiesced repair waits for uploads to finish.
 priv const QUIESCE_NS: u64 = 300_000_000_000
 
@@ -23,7 +25,11 @@ priv fn bind_admin(path: str) -> std.os.Fd needs { garret.Sys, std.sys.Fs, std.s
         .Err(_) => (),
     }
     let fd = std.sys.Unix.listen(path, 16) catch { e => fail config.Error { msg: "binding $path: $e" } }
-    if (try garret.restrict(path)) is .Err(e) {
+    let ready = try {
+        garret.restrict(path)?
+        std.sys.Net.set_nonblocking(fd, true) catch { e => fail config.Error { msg: "binding $path: $e" } }
+    }
+    if ready is .Err(e) {
         std.sys.Net.close_quiet(move fd)
         fail e
     }
@@ -31,33 +37,36 @@ priv fn bind_admin(path: str) -> std.os.Fd needs { garret.Sys, std.sys.Fs, std.s
     fd
 }
 
-/// Answers admin connections, one after another, for as long as the process runs.
+/// Answers admin connections, one after another, for as long as the process runs. It waits in the
+/// poller, never in `accept` or `recv`: a thread blocked there still counts as running, and on a small
+/// machine that keeps other tasks from starting.
 priv fn serve_admin(server: Server, listener: std.os.Fd)
-    needs { sqlite.C, garret.Metrics, std.os.Libc, s3.Blobs, std.sys.Net, std.sys.Clock, std.sys.Fs, std.Log }
+    needs { sqlite.C, garret.Metrics, std.os.Libc, s3.Blobs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.Log } fails { std.sys.IoError }
 {
+    let waiter = serve.Waiter { poller: std.sys.Poll.open()? }
+    defer { let _ = try std.sys.Poll.close(mut waiter.poller) }
     while true {
-        // Threads share the C library, but not `std.sys.Unix`.
-        match move (try std.os.unix_accept(listener)) {
-            .Ok(fd) => {
-                if (try converse(server, fd)) is .Err(e) { std.Log.warn("admin connection failed: $e") }
-                std.sys.Net.close_quiet(move fd)
-            },
-            .Err(e) => {
-                std.Log.warn("admin socket: $e")
-                std.sys.Clock.sleep(std.time.millis(200))
-            },
+        if !waiter.ready(listener, .Readable, std.sys.Clock.now() + ADMIN_IDLE_NS)? { continue }
+        // Threads share the C library, but not `std.sys.Unix`. The other task may have been faster.
+        if move (try std.os.unix_accept(listener)) is .Ok(fd) {
+            let talked = try {
+                std.sys.Net.set_nonblocking(fd, false)?
+                converse(server, fd, mut waiter)?
+            }
+            if talked is .Err(e) { std.Log.warn("admin connection failed: $e") }
+            std.sys.Net.close_quiet(move fd)
         }
     }
 }
 
-priv fn converse(server: Server, fd: std.os.Fd)
-    needs { sqlite.C, garret.Metrics, s3.Blobs, std.sys.Net, std.sys.Clock, std.sys.Fs, std.Log } fails { std.sys.IoError }
+priv fn converse(server: Server, fd: std.os.Fd, mut waiter: serve.Waiter)
+    needs { sqlite.C, garret.Metrics, s3.Blobs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.Log } fails { std.sys.IoError }
 {
     let rx = std.bytes.Bytes.new()
     loop {
         let end = std.bytes.find_byte(rx, 0, rx.len(), '\n')
         if end == rx.len() {
-            if rx.len() > MAX_LINE || std.sys.Net.recv_upto(fd, mut rx, 65_536)? == 0 { return }
+            if rx.len() > MAX_LINE || !waiter.ready(fd, .Readable, std.sys.Clock.now() + ADMIN_IDLE_NS)? || std.sys.Net.recv_upto(fd, mut rx, 65_536)? == 0 { return }
             continue
         }
         let reply = answer_admin(server, rx.view_range(0, end)) catch { e => "{\"error\":{\"message\":${std.json.encode(e.msg)}}}" }
