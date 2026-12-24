@@ -40,7 +40,7 @@ where
     F: FnOnce(&mut rusqlite::Connection) -> Result<T> + Send + 'static,
     T: Send + 'static,
 {
-    db::run_locked(conn, "pusher", true, None, f).await
+    db::run_locked(conn, "pusher", true, f).await
 }
 
 /// [`db_run`] without a span of its own, for a loop that runs one query per
@@ -50,7 +50,7 @@ where
     F: FnOnce(&mut rusqlite::Connection) -> Result<T> + Send + 'static,
     T: Send + 'static,
 {
-    db::run_locked(conn, "pusher", false, None, f).await
+    db::run_locked(conn, "pusher", false, f).await
 }
 
 #[cfg(test)]
