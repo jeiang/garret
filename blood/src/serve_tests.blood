@@ -1,0 +1,39 @@
+namespace serve
+
+priv const SECOND: u64 = 1_000_000_000
+
+test "a request head must be whole in time, however its bytes trickle in" {
+    provide { std.sys.Host } {
+        let lp = Loop { poller: std.sys.Poll.open()?, now: SECOND }
+        defer { let _ = try std.sys.Poll.close(mut lp.poller) }
+        let waker = lp.poller.waker(std.sys.Token { raw: RETURNED })?
+        defer waker.release()
+        let fds = Vec.new_linear<Option<std.os.Fd>>()
+        defer { Vec.drain_with(move fds) { move fd => drop_fd(move fd) } }
+        let returned: std.sync.Channel<Option<std.os.Fd>> = std.sync.Channel.unbounded()
+        defer { returned.close_drain { move fd => drop_fd(move fd) } }
+        let back = returned.sink()
+        defer back.release()
+        let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+        defer { jobs.close_drain { move job => job.finish(false) } }
+        let (near, client) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move client)
+        adopt(mut lp, mut fds, move near, false)
+        let open: Vec<u64> = []
+        // Whole requests keep a connection alive; pieces of one do not.
+        for piece in ["GET / HTTP/1.1\r\nHost: x\r\n\r\n", "GET / HTTP/1.1\r\nHost: x\r\n\r\n", "GET / HTTP/1.1\r\n", "Host: x\r\n", "A: b\r\n", "C: d\r\n"] {
+            lp.now += 12 * SECOND
+            let _ = try std.sys.Net.send(client, std.bytes.of_str(piece))
+            if lp.open == 1 {
+                turn(mut lp, mut fds, 0, jobs, back, waker) { _rx, _head, _internal, mut reply =>
+                    reply.send(200, "")
+                    After.Keep
+                }
+            }
+            sweep(mut lp, mut fds)
+            open.push(lp.open)
+        }
+        // Due 30 s after the last reply, so the third piece comes too late.
+        assert open == [1, 1, 1, 1, 0, 0]
+    }
+}
