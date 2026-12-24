@@ -347,10 +347,11 @@ priv fn start() needs { std.sys.Host, std.sys.Unix, std.os.Libc, garret.Sys, sql
     let cfg = config.parse_pusher(garret.read_config("pusher")?)?
     if cfg.telemetry { std.Log.warn("[telemetry] is not supported: no spans are exported") }
     if cfg.gc is .None { std.Log.warn("no [gc] section: the cache is unbounded and will never evict") }
-    // Each of these holds a thread, and the host says how many there may be.
+    // Each of these holds a thread. The runtime allows 256, or 16 per processor if that is more, and at
+    // most a quarter of the host's process limits.
     let (senders, checkers) = (sender_threads(cfg.limits), std.num.min(std.tasks.Tasks.width() / 2, MAX_CHECKERS))
     let most = std.tasks.Tasks.carrier_limit().saturating_sub(SPARE_WORKERS + senders + checkers + OTHER_THREADS)
-    if most == 0 { fail config.Error { msg: "this host allows too few threads (${std.tasks.Tasks.carrier_limit()}) to take uploads" } }
+    if most == 0 { fail config.Error { msg: "the process limits leave too few threads (${std.tasks.Tasks.carrier_limit()}) to take uploads" } }
     if cfg.limits.max_concurrent_uploads > most {
         std.Log.warn("limits.max_concurrent_uploads: running at most $most at once, one thread each")
         cfg.limits.max_concurrent_uploads = most
