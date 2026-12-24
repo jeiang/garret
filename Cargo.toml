@@ -11,3 +11,6 @@ license = "MIT"
 garret-client = { path = "crates/garret-client" }
 garret-common = { path = "crates/garret-common" }
 garret-server = { path = "crates/garret-server" }
+
+[profile.release]
+strip = "symbols"

@@ -20,6 +20,10 @@ use crate::telemetry::Telemetry;
 /// timeout (see `storage`).
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How often recorded histogram samples are folded into their buckets. Until
+/// then, or a scrape, the exporter holds every one of them in memory.
+const METRICS_UPKEEP: Duration = Duration::from_secs(5);
+
 /// What [`start`] hands a service.
 pub struct Started<C> {
     /// The loaded and validated config.
@@ -62,6 +66,15 @@ pub async fn start<C: ServiceConfig>(service: &str) -> Result<Started<C>> {
     };
     init_tracing(telemetry.tracer(service));
     let metrics = crate::metrics::install(service)?;
+    tokio::spawn({
+        let metrics = metrics.clone();
+        async move {
+            loop {
+                tokio::time::sleep(METRICS_UPKEEP).await;
+                metrics.run_upkeep();
+            }
+        }
+    });
     let metrics_listener = bind(config.metrics_listen(), "metrics").await?;
     let listener = bind(config.listen(), service).await?;
     let metrics_app = crate::metrics::router(metrics);

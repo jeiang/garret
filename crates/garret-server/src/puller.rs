@@ -3,6 +3,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
@@ -27,20 +28,37 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 
 /// A database connection: sync rusqlite behind a tokio Mutex. Bump flushes and
-/// browse queries wait for it asynchronously ([`on_conn`]); pull reads take it
-/// on their blocking thread ([`db_read`]).
+/// browse queries wait for it asynchronously ([`on_conn`]).
 type Conn = Arc<tokio::sync::Mutex<rusqlite::Connection>>;
 
-/// The pull-path connection, locked on the blocking thread that uses it
-/// ([`db_read`]).
-type PullConn = Arc<Mutex<rusqlite::Connection>>;
+/// The pull-path connection, owned by one thread that runs reads in the order
+/// they arrive ([`db_read`]). Not the blocking pool: that wakes a thread per
+/// read only for them to queue for the connection, while this one answers a
+/// whole burst per wakeup.
+#[derive(Clone)]
+struct PullReader(std::sync::mpsc::Sender<PullRead>);
+
+type PullRead = Box<dyn FnOnce(&mut rusqlite::Connection) + Send>;
+
+impl PullReader {
+    fn start(mut conn: rusqlite::Connection) -> Self {
+        let (reads, queue) = std::sync::mpsc::channel::<PullRead>();
+        std::thread::spawn(move || {
+            for read in queue {
+                // A read that panics fails its own request, not the thread.
+                let _ = catch_unwind(AssertUnwindSafe(|| read(&mut conn)));
+            }
+        });
+        Self(reads)
+    }
+}
 
 /// The Puller's database connections, opened together once the Pusher has
 /// created the database. Separate connections, so neither a bump flush
 /// waiting on a Pusher write nor a slow browse query ever holds up
 /// a pull-path read.
 struct Db {
-    pull: PullConn,
+    pull: PullReader,
     bump: Conn,
     browse: Conn,
 }
@@ -297,23 +315,43 @@ where
     .unwrap_or_else(|e| Err(anyhow::anyhow!("{which} database task failed: {e}")))
 }
 
-/// A pull-path database read under the configured budget, queueing for the
-/// connection included. The lock is taken on the blocking thread, not awaited
-/// before it: holding the connection across the hand-off to the blocking pool
-/// serializes that hand-off and costs about 15% of pull throughput at 20
-/// concurrent clients. A read queued behind a wedged holder keeps its thread,
-/// and never runs once its request has been answered.
-async fn db_read<T, F>(conn: PullConn, budget: Duration, read: F) -> Result<T, Degraded>
+/// A pull-path database read under the configured budget, queueing included.
+/// Off the async workers, a wedged read delays only the reads behind it, and
+/// each of those degrades when its own budget runs out. One still queued when
+/// its request has been answered, or its client is gone, never runs.
+async fn db_read<T, F>(reader: &PullReader, budget: Duration, read: F) -> Result<T, Degraded>
 where
     F: FnOnce(&rusqlite::Connection) -> anyhow::Result<T> + Send + 'static,
     T: Send + 'static,
 {
-    let deadline = Instant::now() + budget;
-    let task = db::run_locked(&conn, "pull", true, Some(deadline), move |conn| read(conn));
-    match tokio::time::timeout(budget, task).await {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(e)) => {
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    // The reader thread does not inherit the caller's span: enter it there, so
+    // the query span is a child of the request that caused it.
+    let span = tracing::debug_span!(
+        "db.call",
+        db.conn = "pull",
+        db.lock_wait_ms = tracing::field::Empty,
+    );
+    let queued = Instant::now();
+    let read = move |conn: &mut rusqlite::Connection| {
+        let waited = queued.elapsed();
+        metrics::histogram!(garret_metrics::DB_LOCK_WAIT_SECONDS, "conn" => "pull").record(waited);
+        span.record("db.lock_wait_ms", waited.as_millis() as u64);
+        let _entered = span.enter();
+        if !answer.is_closed() {
+            let _ = answer.send(read(conn));
+        }
+    };
+    // The thread outlives every sender, so this cannot fail.
+    let _ = reader.0.send(Box::new(read));
+    match tokio::time::timeout(budget, answered).await {
+        Ok(Ok(Ok(value))) => Ok(value),
+        Ok(Ok(Err(e))) => {
             tracing::error!("{e:#}");
+            Err(Degraded::DbError)
+        }
+        Ok(Err(_)) => {
+            tracing::error!("pull database read panicked");
             Err(Degraded::DbError)
         }
         Err(_elapsed) => Err(Degraded::DbTimeout),
@@ -394,27 +432,10 @@ fn browse_routes(issuer: Option<&IssuerConfig>) -> Result<Router<Arc<AppState>>>
         )))
 }
 
-/// Blocking threads. Pull reads serialize on one SQLite connection, so the
-/// pool only needs room for the one read that holds it, a few queued behind it,
-/// and one browse query: hundreds of threads waiting on the same mutex add
-/// futex wakeups without adding concurrency.
-const MAX_BLOCKING_THREADS: usize = 8;
-
 /// Runs the Puller with the config file named by the first argument, until
 /// SIGTERM or SIGINT.
-pub fn main() -> Result<()> {
-    // Explicit, rather than #[tokio::main], for the blocking-pool bound. The
-    // worker count keeps the default (one per core). A read that finds no free
-    // blocking thread waits in the pool's queue, and its budget still trips:
-    // db_read's timeout wraps the join handle, not the read itself.
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .max_blocking_threads(MAX_BLOCKING_THREADS)
-        .build()?
-        .block_on(run())
-}
-
-async fn run() -> Result<()> {
+#[tokio::main]
+pub async fn main() -> Result<()> {
     let crate::runtime::Started {
         config: cfg,
         listener,
@@ -448,7 +469,7 @@ async fn run() -> Result<()> {
                     bump.busy_timeout(BUMP_BUSY_TIMEOUT)?;
                     let conn = |conn| Arc::new(tokio::sync::Mutex::new(conn));
                     let db = Db {
-                        pull: Arc::new(Mutex::new(pull)),
+                        pull: PullReader::start(pull),
                         bump: conn(bump),
                         browse: conn(db::open(&db_path, false)?),
                     };
@@ -529,7 +550,7 @@ async fn narinfo(state: &AppState, file: &str) -> Outcome {
             db::get_object_and_last_accessed(conn, &hash).with_context(|| format!("narinfo {hash}"))
         }
     };
-    match db_read(db.pull.clone(), state.db_read_budget, read).await {
+    match db_read(&db.pull, state.db_read_budget, read).await {
         Ok(Some((obj, last_accessed_at))) => {
             state.bumps.hit(hash, last_accessed_at, unix_now());
             Outcome::Hit(
@@ -580,14 +601,14 @@ where
 /// Cached for [`READ_PROBE_TTL`] by [`cached_probe`], so the public route
 /// cannot be used to hammer S4.
 async fn ready_deep(State(state): State<Arc<AppState>>) -> Response {
-    let Some(conn) = state.db().map(|db| db.pull.clone()) else {
+    let Some(reader) = state.db().map(|db| db.pull.clone()) else {
         return unavailable();
     };
     let probe = {
         let state = state.clone();
         async move {
             let started = Instant::now();
-            let outcome = tokio::time::timeout(READ_PROBE_TIMEOUT, probe_read(&state, conn))
+            let outcome = tokio::time::timeout(READ_PROBE_TIMEOUT, probe_read(&state, &reader))
                 .await
                 .unwrap_or_else(|_| Err(format!("no answer within {READ_PROBE_TIMEOUT:?}")));
             let label = if outcome.is_ok() { "ok" } else { "failed" };
@@ -607,11 +628,11 @@ async fn ready_deep(State(state): State<Arc<AppState>>) -> Response {
 
 /// Fetches the first byte of the most recently accessed blob through a
 /// presigned URL. An empty cache has nothing to read, so it passes.
-async fn probe_read(state: &AppState, conn: PullConn) -> Result<(), String> {
+async fn probe_read(state: &AppState, reader: &PullReader) -> Result<(), String> {
     let read = |conn: &rusqlite::Connection| {
         db::most_recently_accessed(conn).context("deep readiness probe")
     };
-    let hash = db_read(conn, state.db_read_budget, read)
+    let hash = db_read(reader, state.db_read_budget, read)
         .await
         .map_err(|degraded| format!("database read degraded: {}", degraded.reason()))?;
     let Some(hash) = hash else {
@@ -669,7 +690,7 @@ async fn nar_redirect(state: &AppState, file: &str) -> Outcome {
             db::exists(conn, &hash).with_context(|| format!("nar {hash}"))
         }
     };
-    match db_read(db.pull.clone(), state.db_read_budget, read).await {
+    match db_read(&db.pull, state.db_read_budget, read).await {
         Ok(true) => {}
         Ok(false) => return Outcome::Miss,
         Err(degraded) => return Outcome::Degraded(degraded),
@@ -821,12 +842,8 @@ mod tests {
         wrap(rusqlite::Connection::open_in_memory().unwrap())
     }
 
-    fn wrap_pull(conn: rusqlite::Connection) -> PullConn {
-        Arc::new(Mutex::new(conn))
-    }
-
-    fn pull_conn() -> PullConn {
-        wrap_pull(rusqlite::Connection::open_in_memory().unwrap())
+    fn pull_reader() -> PullReader {
+        PullReader::start(rusqlite::Connection::open_in_memory().unwrap())
     }
 
     /// Stands in for a wedged statement: blocks its thread until the test
@@ -836,12 +853,12 @@ mod tests {
             .context("never released")
     }
 
-    /// The read is sync under the connection lock; the budget must still
-    /// trip while it is wedged — hence the blocking pool.
+    /// The read is sync; the budget must still trip while it is wedged —
+    /// hence the reader thread.
     #[tokio::test]
     async fn a_wedged_read_trips_the_budget_instead_of_hanging() {
         let (release, gate) = std::sync::mpsc::channel();
-        let got = db_read(pull_conn(), Duration::from_millis(25), move |_| {
+        let got = db_read(&pull_reader(), Duration::from_millis(25), move |_| {
             wedge(&gate)
         })
         .await;
@@ -849,77 +866,50 @@ mod tests {
         assert_eq!(got, Err(Degraded::DbTimeout));
     }
 
-    /// Same failure mode, different cause: the wedged reader holds the lock,
-    /// and the next read queues behind it. Its budget must trip too.
+    /// Same failure mode, different cause: the read waits behind a wedged one.
+    /// Its budget must trip too, and once it has, the read must never run.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_read_queued_behind_a_wedged_lock_holder_trips_its_budget() {
-        let conn = pull_conn();
+    async fn a_read_queued_behind_a_wedged_one_degrades_and_never_runs() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let reader = pull_reader();
         let (holding_tx, holding_rx) = std::sync::mpsc::channel();
         let (release, gate) = std::sync::mpsc::channel();
-        let wedged = db_read(conn.clone(), Duration::from_millis(25), move |_| {
-            // Signal that the lock is held so the queued read provably starts
-            // second; otherwise it could win the lock and succeed.
-            holding_tx.send(()).unwrap();
-            wedge(&gate)
+        let wedged = tokio::spawn({
+            let reader = reader.clone();
+            async move {
+                db_read(&reader, Duration::from_millis(25), move |_| {
+                    // Signal that this read is running, so the queued one
+                    // provably starts second.
+                    holding_tx.send(()).unwrap();
+                    wedge(&gate)
+                })
+                .await
+            }
         });
-        let wedged = tokio::spawn(wedged);
         holding_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("wedged read should acquire the lock");
-        let queued = db_read(conn, Duration::from_millis(25), |_| Ok(())).await;
+            .expect("the wedged read should start");
+        let ran = Arc::new(AtomicBool::new(false));
+        let queued = db_read(&reader, Duration::from_millis(25), {
+            let ran = ran.clone();
+            move |_| {
+                ran.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .await;
         let _ = release.send(());
-        let wedged = wedged.await.unwrap();
-        assert_eq!(wedged, Err(Degraded::DbTimeout));
+        assert_eq!(wedged.await.unwrap(), Err(Degraded::DbTimeout));
         assert_eq!(
             queued,
             Err(Degraded::DbTimeout),
             "queued read should degrade, not wait"
         );
-    }
-
-    /// A saturated blocking pool must degrade a read, not hang it: the budget
-    /// wraps the join handle, so a read that never gets a thread still trips.
-    #[test]
-    fn a_read_that_finds_no_blocking_thread_still_trips_its_budget() {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .max_blocking_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let conn = pull_conn();
-            let (holding_tx, holding_rx) = std::sync::mpsc::channel();
-            let (release, gate) = std::sync::mpsc::channel();
-            let wedged = tokio::task::spawn_blocking({
-                let conn = conn.clone();
-                move || {
-                    let _held = conn.lock();
-                    holding_tx.send(()).unwrap();
-                    let _ = gate.recv_timeout(Duration::from_secs(5));
-                }
-            });
-            holding_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("the wedged task should take the only blocking thread");
-
-            let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let got = db_read(conn, Duration::from_millis(25), {
-                let ran = ran.clone();
-                move |_| {
-                    ran.store(true, std::sync::atomic::Ordering::SeqCst);
-                    Ok(())
-                }
-            })
-            .await;
-            assert_eq!(got, Err(Degraded::DbTimeout));
-            assert!(
-                !ran.load(std::sync::atomic::Ordering::SeqCst),
-                "the read ran despite there being no blocking thread"
-            );
-            let _ = release.send(());
-            wedged.await.unwrap();
-        });
+        // This one runs after everything queued before it.
+        let after = db_read(&reader, Duration::from_secs(5), |_| Ok(())).await;
+        assert_eq!(after, Ok(()));
+        assert!(!ran.load(Ordering::SeqCst), "the abandoned read ran");
     }
 
     const DAY: i64 = 86400;
@@ -999,9 +989,16 @@ mod tests {
     }
 
     /// Flushes `state`'s queued bumps on its pull connection; how many it wrote.
-    async fn flush(state: &AppState) -> usize {
-        let mut conn = state.db().unwrap().pull.lock();
-        state.bumps.flush(&mut conn, unix_now()).unwrap()
+    async fn flush(state: &Arc<AppState>) -> usize {
+        let (done, flushed) = tokio::sync::oneshot::channel();
+        let PullReader(reads) = state.db().unwrap().pull.clone();
+        let state = state.clone();
+        let flush = move |conn: &mut rusqlite::Connection| {
+            done.send(state.bumps.flush(conn, unix_now()).unwrap())
+                .unwrap();
+        };
+        reads.send(Box::new(flush)).unwrap();
+        flushed.await.unwrap()
     }
 
     /// Nearly every hit is on a fresh row, and it must not write: not even
@@ -1117,15 +1114,13 @@ mod tests {
     /// connection must keep serving.
     #[tokio::test]
     async fn a_panicked_read_does_not_break_later_reads() {
-        let conn = pull_conn();
-        let panicked = db_read(
-            conn.clone(),
-            Duration::from_secs(5),
-            |_| -> anyhow::Result<()> { panic!("boom") },
-        )
+        let reader = pull_reader();
+        let panicked = db_read(&reader, Duration::from_secs(5), |_| -> anyhow::Result<()> {
+            panic!("boom")
+        })
         .await;
         assert_eq!(panicked, Err(Degraded::DbError));
-        let next = db_read(conn, Duration::from_secs(5), |_| Ok(42)).await;
+        let next = db_read(&reader, Duration::from_secs(5), |_| Ok(42)).await;
         assert_eq!(next, Ok(42));
     }
 
@@ -1148,7 +1143,7 @@ mod tests {
     async fn state_with_db(pull: rusqlite::Connection) -> Arc<AppState> {
         let state = state().await;
         let db = Db {
-            pull: wrap_pull(pull),
+            pull: PullReader::start(pull),
             bump: conn(),
             browse: conn(),
         };
@@ -1246,7 +1241,7 @@ mod tests {
         let browse_conn = db::open(":memory:", true).unwrap();
         db::migrate(&browse_conn).unwrap();
         let db = Db {
-            pull: pull_conn(),
+            pull: pull_reader(),
             bump: conn(),
             browse: wrap(browse_conn),
         };

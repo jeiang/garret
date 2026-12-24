@@ -46,13 +46,11 @@ pub struct Object {
 /// blocking thread. The wait for the lock is recorded under `which` as
 /// [`crate::metrics::DB_LOCK_WAIT_SECONDS`] and, when `traced`, on a `db.call`
 /// span entered on that thread as a child of the caller's (a loop running one
-/// query per item passes `false`, or its trace drowns in them). A call still
-/// queued for the lock at `deadline` fails without running.
+/// query per item passes `false`, or its trace drowns in them).
 pub(crate) async fn run_locked<T, F>(
     conn: &std::sync::Arc<parking_lot::Mutex<Connection>>,
     which: &'static str,
     traced: bool,
-    deadline: Option<std::time::Instant>,
     f: F,
 ) -> Result<T>
 where
@@ -76,10 +74,6 @@ where
         if let Some(span) = &span {
             span.record("db.lock_wait_ms", waited.as_millis() as u64);
         }
-        anyhow::ensure!(
-            deadline.is_none_or(|deadline| std::time::Instant::now() <= deadline),
-            "{which} database call abandoned: its budget elapsed while it queued"
-        );
         f(&mut conn)
     })
     .await
