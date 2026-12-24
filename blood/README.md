@@ -63,19 +63,19 @@ sitting idle: fewer threads, fewer wakeups and less private memory.
 
 ### How much of this needs Blood
 
-Part of the gain is the design, which Rust could share. Scratch builds of the Rust
-servers show how much.
+Part of the gain is the design, which Rust can share.
 
-**Pulls.** The shipped Puller hands every database read to a blocking thread
-behind one shared connection. Reading on the worker thread instead, through a
-connection of its own, takes about 20 lines. With an optimized build it closes two
-thirds of the gap in CPU per request. The price, which the port pays too: a read
-that waits for a lock holds up everything else on its thread.
+**Pulls.** The Rust Puller measured above wakes a blocking thread for every
+database read, and those threads queue for one connection.
+[#121](https://github.com/jeiang/garret/pull/121) gives the reads one thread of
+their own, which closes more than half of the gap in CPU per request on one core.
+Reading in place on the worker threads, as the port does, is faster again but
+gives up a guarantee: a stuck read then holds up everything else on its thread.
 
 | narinfo only | 1 core, req/s | p99, ms | CPU, µs | 4 cores, req/s | p99, ms |
 | --- | --- | --- | --- | --- | --- |
 | Rust | 37,200 | 6.3 | 24.1 | 105,000 | 2.2 |
-| Rust, optimized build | 40,500 | 6.1 | 22.1 | 111,000 | 2.4 |
+| Rust with #121 | 58,200 | 0.8 | 14.6 | 122,000 | 0.8 |
 | Rust, optimized build, reads in place | 64,900 | 0.6 | 12.8 | 258,000 | 0.5 |
 | Blood | 99,500 | 0.6 | 7.6 | 392,000 | 1.7 |
 
@@ -95,8 +95,10 @@ because it reuses its upload buffers.
   `RUST_LOG` takes one level, not a filter per target.
 - **No presign cache.** A URL costs one hash and one HMAC, so
   `presign_budget_ms` is accepted and unused.
-- **The pull read budget covers waiting for a lock**, after which reads pause for
-  one budget. It does not interrupt a query that is merely slow.
+- **A stuck database read holds up pulls.** Reads run on the event loops, so the
+  read budget covers only waits that SQLite's busy timeout ends. With another
+  process holding the WAL read locks for 3 seconds, every request took all 3,
+  `/nix-cache-info` included. The Rust Puller answers 404 after 250 ms.
 - **Every upload holds a thread.** Blood's runtime allows 256, or 16 per core
   above 16 cores, and at most a quarter of the host's process limits. That caps
   `max_concurrent_uploads` at 218 on 8 cores, and the Pusher warns when it lowers
