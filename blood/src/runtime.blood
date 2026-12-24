@@ -114,7 +114,7 @@ pub fn restrict(path: str) needs { Sys } fails { config.Error } {
 }
 
 /// Tells systemd (`Type=notify`) the service is ready. Does nothing outside systemd.
-pub fn notify_ready() needs { Sys, std.sys.Env, std.sys.Net, std.sys.Clock, std.Log, std.os.Libc } {
+pub fn notify_ready() needs { Sys, std.sys.Env, std.sys.Net, std.Log, std.os.Libc } {
     let path = std.sys.Env.var("NOTIFY_SOCKET") ?? ""
     if path.is_empty() { return }
     // struct sockaddr_un: AF_UNIX, then the path; a leading @ names the abstract namespace.

@@ -58,11 +58,11 @@ test "a database from before pushed_at gets it from created_at" {
     }
 }
 
-test "sigs render one line each, escapes undone" {
+test "sigs render one line each, escapes undone, and broken ones are refused" {
     let out = std.bytes.Bytes.new()
-    push_sigs(b"[\"a-1:Zm9v+/==\",\"b\\\"c:eA==\"]", mut out)
-    push_sigs(b"[]", mut out)
+    assert push_sigs(b"[\"a-1:Zm9v+/==\",\"b\\\"c:eA==\"]", mut out) && push_sigs(b"[]", mut out)
     assert out.to_str()? == "Sig: a-1:Zm9v+/==\nSig: b\"c:eA==\n"
+    for broken in ["", "not json", "[\"a", "[\"a]", "[1]", "{\"a\":\"b\"}"] { assert !push_sigs(std.bytes.of_str(broken), mut out) }
 }
 
 test "an object round-trips with its references sorted" {

@@ -322,7 +322,7 @@ priv fn store_object(server: Server, mut call: serve.Call, mut waiter: serve.Wai
 
 /// Aborts the multipart uploads of whatever is still uploading at the end of the drain, so a restart
 /// leaks no parts. The threads cut off may open one more meanwhile, so it lists until none is left.
-priv fn abort_the_rest(server: Server) needs { garret.Metrics, s3.Blobs, std.sys.Clock, std.Log } {
+priv fn abort_the_rest(server: Server) needs { s3.Blobs, std.sys.Clock, std.Log } {
     std.Log.warn("uploads still in flight after ${DRAIN_NS / 1_000_000_000}s: aborting their multiparts")
     let until = std.sys.Clock.now() + ABORT_NS
     while std.sys.Clock.now() < until {
@@ -374,11 +374,19 @@ priv fn start() needs { std.sys.Host, std.sys.Unix, std.os.Libc, garret.Sys, sql
     run(move server, move storage, checkers, serve.Doors { public, internal: .Some(internal), stop, drain_ns: DRAIN_NS }, admin)
 }
 
+/// A signing key. One that others can read is refused: the Puller's user must not be able to.
 priv fn read_key(file: str) -> narinfo.Key needs { std.sys.Fs } fails { config.Error } {
-    let text = std.sys.Fs.read_text(file) catch {
+    let (mode, text) = try {
+        // Through the file itself, because secrets are often links.
+        let fd = std.sys.Fs.open(file, .Read)?
+        let meta = try std.sys.Fs.stat_fd(fd)
+        std.sys.Fs.close(move fd)?
+        (meta?.mode, std.sys.Fs.read_text(file)?)
+    } catch {
         std.Malformed { .. } => fail config.Error { msg: "signing key $file is not UTF-8" },
         std.sys.IoError { kind, .. } => fail config.Error { msg: "reading signing key $file: $kind" },
     }
+    if mode & 0o077 != 0 { fail config.Error { msg: "signing key $file is readable by group/other; fix with `chmod 0400 $file` and `chown garret $file`" } }
     narinfo.Key.parse(text) catch { e => fail config.Error { msg: "$file: ${e.msg}" } }
 }
 

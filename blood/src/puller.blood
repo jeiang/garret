@@ -17,7 +17,7 @@ priv const DRAIN_NS: u64 = 10_000_000_000
 priv const TEXT: str = "Content-Type: text/plain; charset=utf-8\r\n"
 
 /// What every thread shares.
-priv struct Server {
+pub struct Server {
     cfg: config.Puller
     bucket: s3.Bucket
     /// Set once the Pusher has created and migrated the database.
@@ -26,6 +26,12 @@ priv struct Server {
     bumps: Mutex<Set<str>>
     probe: Probe
     stopping: std.sync.WaitFlag
+}
+
+pub fn Server.close(move s: Server) {
+    let Server { bumps, stopping, .. } = move s
+    let _ = Mutex.into_inner(move bumps)
+    stopping.close()
 }
 
 /// What one event loop keeps to itself.
@@ -333,9 +339,7 @@ priv fn start() needs { std.sys.Host, std.os.Libc, garret.Sys, sqlite.C, std.tas
     }
     jobs.close_drain { move job => job.finish(false) }
     if move verifier is .Some(v) { v.close() }
-    let Server { bumps, stopping, .. } = move server
-    let _ = Mutex.into_inner(move bumps)
-    stopping.close()
+    server.close()
 }
 
 pub fn main() -> u8 {

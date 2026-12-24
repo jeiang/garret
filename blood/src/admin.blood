@@ -123,7 +123,7 @@ priv struct Deleted {
 /// Removes Objects outright, whatever still refers to them: GC decides by reachability, and this is
 /// the operator saying otherwise.
 priv fn delete(server: Server, hashes: [str], dry_run: bool) -> Deleted
-    needs { sqlite.C, garret.Metrics, s3.Blobs, std.sys.Clock, std.Log } fails { Error }
+    needs { sqlite.C, garret.Metrics, s3.Blobs, std.sys.Clock } fails { Error }
 {
     let seen: Set<str> = Set.new()
     let once: Vec<str> = []

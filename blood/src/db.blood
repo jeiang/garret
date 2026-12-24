@@ -160,7 +160,8 @@ pub fn Reader.narinfo(r: Reader, hash: [u8], mut scratch: std.bytes.Bytes, mut o
     push_line(st, 7, "CA: ", mut out)
     scratch.clear()
     st.push_text(8, mut scratch)
-    push_sigs(scratch, mut out)
+    // Never an unsigned narinfo in place of a broken row.
+    if !push_sigs(scratch, mut out) { fail sqlite.Error { code: 0, msg: "sigs of ${std.text.from_utf8_lossy(hash)} are not JSON" } }
     .Some(st.int(9))
 }
 
@@ -172,23 +173,30 @@ priv fn push_line(st: sqlite.Stmt, col: i32, label: str, mut out: std.bytes.Byte
     if out.len() == from + label.len() { out.truncate(from) } else { out.push_byte('\n') }
 }
 
-/// A `Sig:` line for each string of the JSON array `json`.
-priv fn push_sigs(json: [u8], mut out: std.bytes.Bytes) {
-    let i: u64 = 0
-    while i < json.len() {
-        let open = std.bytes.find_byte(json, i, json.len(), '"')
-        if open == json.len() { return }
+/// A `Sig:` line for each string of `json`: `false` if that is not an array of strings.
+priv fn push_sigs(json: [u8], mut out: std.bytes.Bytes) -> bool {
+    if json.len() < 2 || json[0] != '[' || json[json.len() - 1] != ']' { return false }
+    let end = json.len() - 1
+    let i: u64 = 1
+    while i < end {
+        if json[i] == ',' {
+            i += 1
+            continue
+        }
+        if json[i] != '"' { return false }
         out.push_str("Sig: ")
-        i = open + 1
-        while i < json.len() && json[i] != '"' {
+        i += 1
+        while i < end && json[i] != '"' {
             // Key names and base64 hold nothing JSON escapes but a quote or a backslash.
             if json[i] == '\\' { i += 1 }
             out.push_byte(json[i])
             i += 1
         }
+        if i >= end { return false }
         out.push_byte('\n')
         i += 1
     }
+    true
 }
 
 /// Sets `last_accessed_at` on every row of `hashes` that is staler than `stale_after` seconds.

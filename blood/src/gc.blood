@@ -58,7 +58,7 @@ pub fn Deletion.release(move d: Deletion, server: Server) {
 /// Deletes the queued Blobs, then releases the claims whether or not that worked: a Blob that stayed
 /// is an orphan for the sweep.
 pub fn Deletion.finish(move d: Deletion, server: Server)
-    needs { garret.Metrics, s3.Blobs, std.sys.Clock, std.Log } fails { Error }
+    needs { s3.Blobs } fails { Error }
 {
     let deleted = try s3.Blobs.delete(d.keys)
     d.release(server)
@@ -292,7 +292,7 @@ priv fn sweep(server: Server) needs { sqlite.C, garret.Metrics, s3.Blobs, std.sy
 /// Aborts multipart uploads older than `grace_secs`, except, with `spare_live`, those an upload here
 /// owns. Answers how many.
 priv fn abort_stale(server: Server, grace_secs: i64, spare_live: bool) -> u64
-    needs { garret.Metrics, s3.Blobs, std.sys.Clock } fails { s3.Error }
+    needs { s3.Blobs } fails { s3.Error }
 {
     let count: u64 = 0
     for p in s3.Blobs.pending()? {
