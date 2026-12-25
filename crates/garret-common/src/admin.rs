@@ -60,8 +60,8 @@ pub enum Request {
         /// Compare `file_size` against the S3 object's size for hashes with
         /// both a row and a blob; mismatches are a third finding category.
         verify_sizes: bool,
-        /// Whether, and how, to delete the rows found.
-        repair: Repair,
+        /// Delete the dangling and size-mismatched rows found.
+        repair: bool,
     },
     /// Delete every closure last pushed before a cutoff, keeping anything a
     /// newer push or a live pin still needs.
@@ -90,21 +90,6 @@ pub enum Request {
         /// Report what would go without deleting anything.
         dry_run: bool,
     },
-}
-
-/// Whether [`Request::Fsck`] repairs what it finds.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub enum Repair {
-    /// Report only: the default.
-    No,
-    /// Delete dangling and size-mismatched rows, trusting the live
-    /// in-flight signal.
-    Live,
-    /// Reject new pushes and wait for in-flight uploads to drain before
-    /// repairing, for the degraded case where the live in-flight signal
-    /// alone isn't trusted.
-    Quiesced,
 }
 
 /// The Pusher's reply to a [`Request`]: the variant named after the command
@@ -219,20 +204,14 @@ pub struct FsckReport {
     /// Rows actually deleted this run (dangling + size-mismatch
     /// combined). Zero unless the request asked for a repair.
     pub repaired: usize,
-    /// `None` unless the request was [`Repair::Quiesced`]; then whether
-    /// in-flight uploads reached zero within the timeout. `Some(false)`
-    /// means the drain timed out and no repair happened.
-    pub quiesce_drained: Option<bool>,
 }
 
 impl FsckReport {
     /// Whether `garret-admin fsck` exits zero: no dangling or
-    /// size-mismatched rows and no timed-out quiesce. Orphans alone stay
-    /// informational: the orphan sweep owns them on its own schedule.
+    /// size-mismatched rows. Orphans alone stay informational: the orphan
+    /// sweep owns them on its own schedule.
     pub fn ok(&self) -> bool {
-        self.dangling.is_empty()
-            && self.size_mismatches.is_empty()
-            && self.quiesce_drained != Some(false)
+        self.dangling.is_empty() && self.size_mismatches.is_empty()
     }
 }
 
@@ -306,23 +285,16 @@ mod tests {
             (
                 Request::Fsck {
                     verify_sizes: false,
-                    repair: Repair::Live,
+                    repair: true,
                 },
-                r#"{"command":"fsck","verify_sizes":false,"repair":"live"}"#.to_owned(),
+                r#"{"command":"fsck","verify_sizes":false,"repair":true}"#.to_owned(),
             ),
             (
                 Request::Fsck {
                     verify_sizes: true,
-                    repair: Repair::No,
+                    repair: false,
                 },
-                r#"{"command":"fsck","verify_sizes":true,"repair":"no"}"#.to_owned(),
-            ),
-            (
-                Request::Fsck {
-                    verify_sizes: true,
-                    repair: Repair::Quiesced,
-                },
-                r#"{"command":"fsck","verify_sizes":true,"repair":"quiesced"}"#.to_owned(),
+                r#"{"command":"fsck","verify_sizes":true,"repair":false}"#.to_owned(),
             ),
             (
                 Request::Prune {
@@ -448,33 +420,10 @@ mod tests {
                     }],
                     orphans: vec!["nar/k.nar.zst".into()],
                     repaired: 2,
-                    quiesce_drained: Some(true),
                 }),
                 format!(
-                    r#"{{"fsck":{{"dangling":[{{"store_path_hash":"{hash}","name":"x"}}],"size_mismatches":[{{"store_path_hash":"{hash}","name":"y","db_size":5,"s3_size":6}}],"orphans":["nar/k.nar.zst"],"repaired":2,"quiesce_drained":true}}}}"#
+                    r#"{{"fsck":{{"dangling":[{{"store_path_hash":"{hash}","name":"x"}}],"size_mismatches":[{{"store_path_hash":"{hash}","name":"y","db_size":5,"s3_size":6}}],"orphans":["nar/k.nar.zst"],"repaired":2}}}}"#
                 ),
-            ),
-            (
-                Response::Fsck(FsckReport {
-                    dangling: vec![],
-                    size_mismatches: vec![],
-                    orphans: vec![],
-                    repaired: 0,
-                    quiesce_drained: Some(false),
-                }),
-                r#"{"fsck":{"dangling":[],"size_mismatches":[],"orphans":[],"repaired":0,"quiesce_drained":false}}"#
-                    .to_owned(),
-            ),
-            (
-                Response::Fsck(FsckReport {
-                    dangling: vec![],
-                    size_mismatches: vec![],
-                    orphans: vec![],
-                    repaired: 0,
-                    quiesce_drained: None,
-                }),
-                r#"{"fsck":{"dangling":[],"size_mismatches":[],"orphans":[],"repaired":0,"quiesce_drained":null}}"#
-                    .to_owned(),
             ),
             (
                 Response::Prune {
@@ -507,13 +456,12 @@ mod tests {
     }
 
     #[test]
-    fn fsck_fails_on_dangling_size_mismatch_or_timed_out_quiesce_but_not_orphans() {
+    fn fsck_fails_on_dangling_or_size_mismatch_but_not_orphans() {
         let clean = FsckReport {
             dangling: vec![],
             size_mismatches: vec![],
             orphans: vec!["nar/k.nar.zst".into()],
             repaired: 0,
-            quiesce_drained: Some(true),
         };
         assert!(clean.ok(), "orphans alone must not fail fsck");
         let row = || FsckRow {
@@ -532,10 +480,6 @@ mod tests {
                     db_size: 1,
                     s3_size: 2,
                 }],
-                ..clean.clone()
-            },
-            FsckReport {
-                quiesce_drained: Some(false),
                 ..clean.clone()
             },
         ] {

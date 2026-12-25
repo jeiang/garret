@@ -199,8 +199,7 @@ because fsck runs over the admin socket.
 
 The unit runs `garret-admin fsck` with `fsck.extraArgs` appended verbatim. The
 default is a read-only dry run, but the list is unconstrained:
-`extraArgs = ["--repair"]` makes the scheduled unit delete rows, and
-`["--repair", "--quiesce"]` also rejects pushes while it runs. Set them
+`extraArgs = ["--repair"]` makes the scheduled unit delete rows. Set it
 deliberately.
 
 The unit exits 1, and so shows as failed, when a run finds dangling rows or size
