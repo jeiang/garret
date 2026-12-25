@@ -29,6 +29,9 @@ use tracing::Instrument as _;
 use crate::config::S3Config;
 use garret_common::wire;
 
+/// Keys per `DeleteObjects`: S3 allows 1,000, but MEGA S4 slows down well below that and advises about 100.
+const DELETE_BATCH: usize = 100;
+
 /// An S3 client bound to the cache's bucket. Cheap to clone — the inner
 /// client is already shared.
 #[derive(Clone)]
@@ -985,7 +988,7 @@ impl Storage {
         }
     }
 
-    /// Batched at 1,000 keys — the S3 limit for a single `DeleteObjects`.
+    /// [`DELETE_BATCH`] keys per `DeleteObjects`.
     ///
     /// A 200 can still report per-key failures. Each one is logged and
     /// counted, and once every batch has been tried the call fails: the rows
@@ -996,7 +999,7 @@ impl Storage {
     #[tracing::instrument(name = "s3.delete", level = "debug", skip_all, fields(blobs = keys.len()))]
     pub async fn delete_objects(&self, keys: &[String]) -> Result<()> {
         let (mut failed, mut first_failure) = (0, None);
-        for batch in keys.chunks(1000) {
+        for batch in keys.chunks(DELETE_BATCH) {
             let objects = batch
                 .iter()
                 .map(|k| ObjectIdentifier::builder().key(k).build())
