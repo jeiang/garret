@@ -267,6 +267,11 @@ mod tests {
         let hash = "a".repeat(32);
         for (request, wire) in [
             (Request::Status, r#"{"command":"status"}"#.to_owned()),
+            (Request::Pins, r#"{"command":"pins"}"#.to_owned()),
+            (
+                Request::Show { hash: hash.clone() },
+                format!(r#"{{"command":"show","hash":"{hash}"}}"#),
+            ),
             (Request::GcRun, r#"{"command":"gc-run"}"#.to_owned()),
             (Request::Resign, r#"{"command":"resign"}"#.to_owned()),
             (
@@ -402,6 +407,27 @@ mod tests {
                     missing: vec![hash.clone()],
                 },
                 format!(r#"{{"delete":{{"deleted":1,"bytes_freed":10,"missing":["{hash}"]}}}}"#),
+            ),
+            (Response::Show(None), r#"{"show":null}"#.to_owned()),
+            (
+                Response::Show(Some(serde_json::json!({ "pushed_by": "s" }))),
+                r#"{"show":{"pushed_by":"s"}}"#.to_owned(),
+            ),
+            (
+                Response::Pins(vec![
+                    Pin {
+                        name: "release".into(),
+                        store_path: "/nix/store/x".into(),
+                        expires_at: None,
+                    },
+                    Pin {
+                        name: "old".into(),
+                        store_path: "/nix/store/y".into(),
+                        expires_at: Some(1234),
+                    },
+                ]),
+                r#"{"pins":[{"name":"release","store_path":"/nix/store/x","expires_at":null},{"name":"old","store_path":"/nix/store/y","expires_at":1234}]}"#
+                    .to_owned(),
             ),
             (Response::Pin, r#""pin""#.to_owned()),
             (
