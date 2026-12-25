@@ -489,7 +489,7 @@ async fn push_described(
     }
     pusher.new_trace();
     let hashes = negotiation_hashes(&infos);
-    let missing = match pusher.negotiate(&hashes, true).await {
+    let missing = match pusher.negotiate_retrying(&hashes, true).await {
         Ok(missing) => missing,
         // Every failure keeps the paths on the failed list. A 403 is a policy
         // refusal no retry fixes until the policy changes, so it is said

@@ -25,10 +25,7 @@ use serde_json::json;
 use tokio::{process::Command, sync::mpsc, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-use crate::{
-    http::{ensure_success, error_detail},
-    nar,
-};
+use crate::{http::error_detail, nar};
 
 /// Where push output goes.
 ///
@@ -608,8 +605,29 @@ impl Pusher {
             .collect();
         Ok(retain_missing(
             closure,
-            &self.negotiate(&hashes, refresh_grace).await?,
+            &self.negotiate_retrying(&hashes, refresh_grace).await?,
         ))
+    }
+
+    /// [`negotiate`](Self::negotiate) for a caller about to upload: a push
+    /// opens with it, so it is retried like an upload rather than failing the
+    /// whole run on one dropped connection.
+    pub(crate) async fn negotiate_retrying(
+        &self,
+        hashes: &[&str],
+        refresh_grace: bool,
+    ) -> Result<HashSet<String>> {
+        let mut backoff = Backoff::new(self.max_retries);
+        loop {
+            let error = match self.negotiate(hashes, refresh_grace).await {
+                Ok(missing) => return Ok(missing),
+                Err(e) => e,
+            };
+            match backoff.next(&error) {
+                Some(wait) => tokio::time::sleep(wait).await,
+                None => return Err(error),
+            }
+        }
     }
 
     /// One Negotiation over `hashes`: the subset the cache does not hold. An
@@ -647,10 +665,19 @@ impl Pusher {
             response = send(&token).await.context("negotiating missing paths")?;
         }
 
-        if response.status() == StatusCode::FORBIDDEN {
-            return Err(Refused(error_detail(response).await).into());
+        let status = response.status();
+        if !status.is_success() {
+            let body = error_detail(response).await;
+            return Err(match status {
+                StatusCode::FORBIDDEN => Refused(body).into(),
+                _ => Rejected {
+                    what: "negotiation",
+                    status,
+                    body,
+                }
+                .into(),
+            });
         }
-        let response = ensure_success(response, "negotiation rejected").await?;
         let missing: HashSet<String> = response
             .json()
             .await
@@ -804,7 +831,12 @@ impl Pusher {
         }
         if !status.is_success() {
             let body = error_detail(response).await;
-            return Err(Rejected { status, body }.into());
+            return Err(Rejected {
+                what: "upload",
+                status,
+                body,
+            }
+            .into());
         }
 
         parse_ack(&response.bytes().await.context("reading upload response")?)
@@ -945,12 +977,14 @@ async fn unless_stalled<T>(
     }
 }
 
-/// The Pusher refused an upload with a non-2xx status other than a shed.
-/// Typed so [`Pusher::push_one`] renews the token on a 401 and
-/// [`is_retryable`] reads the status instead of searching the message.
+/// The Pusher refused an upload or a Negotiation with a non-2xx status other
+/// than a shed or a [`Refused`]. Typed so [`Pusher::push_one`] renews the
+/// token on a 401 and [`is_retryable`] reads the status instead of searching
+/// the message.
 #[derive(Debug, thiserror::Error)]
-#[error("upload rejected with {status}: {body}")]
+#[error("{what} rejected with {status}: {body}")]
 struct Rejected {
+    what: &'static str,
     status: StatusCode,
     body: String,
 }
@@ -1336,6 +1370,7 @@ mod tests {
     fn rejected(status: u16) -> anyhow::Error {
         let status = StatusCode::from_u16(status).unwrap();
         Rejected {
+            what: "upload",
             status,
             body: "nope".into(),
         }
@@ -1452,6 +1487,7 @@ mod tests {
     #[test]
     fn only_a_server_status_is_retryable_never_a_body_that_looks_like_one() {
         let body_with_50 = Rejected {
+            what: "upload",
             status: StatusCode::BAD_REQUEST,
             body: "bad nar 500 bytes".into(),
         };

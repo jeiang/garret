@@ -105,9 +105,9 @@ Retries run on two schedules:
   1 s to 30 s, it negotiates that one path: if the cache now holds it, the path
   counts as deduped without uploading again; otherwise it uploads again, and the
   server either takes the upload or answers `in-progress` once more.
-- `5xx` answers and dropped connections get `max_retries` jittered waits
-  doubling from 250 ms. A shed or an `in-progress` wait resets that count, so it
-  bounds consecutive faults.
+- `5xx` answers and dropped connections, to an upload or to the negotiation
+  before it, get `max_retries` jittered waits doubling from 250 ms. A shed or an
+  `in-progress` wait resets that count, so it bounds consecutive faults.
 - Other `4xx` answers fail at once. A 403 is a permanent policy refusal: it is
   never renewed or retried within the push. A 401 renews the token once and
   retries immediately; a second 401 is an ordinary failure.
