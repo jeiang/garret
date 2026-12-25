@@ -8,7 +8,8 @@ a public Puller.
 ## Pusher
 
 The service that accepts NARs from clients over a purpose-built protocol.
-Protected by OIDC (Pocket ID and GitHub Actions issuers). Not exposed publicly.
+Protected by OIDC (Pocket ID and GitHub Actions issuers), so it can face the
+internet when CI outside your network pushes.
 
 ## Puller
 

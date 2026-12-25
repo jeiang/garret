@@ -1139,7 +1139,7 @@ mod tests {
     /// Metric label values are a public contract: a renamed one
     /// breaks every dashboard and alert keyed on it.
     #[test]
-    fn outcome_and_gate_labels_match_spec_08() {
+    fn outcome_and_gate_labels_are_stable() {
         let outcomes = [
             (Outcome::Accepted, "accepted"),
             (Outcome::Malformed, "malformed"),

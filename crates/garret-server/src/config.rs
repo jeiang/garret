@@ -38,8 +38,8 @@ pub struct S3Config {
     pub operation_attempt_timeout_secs: Option<NonZeroU64>,
     /// SigV4-sign upload bodies (a SHA-256 pass over every stored byte).
     /// Off unless set: uploads send `UNSIGNED-PAYLOAD` with a CRC32 checksum
-    /// S3 verifies, and nix checks the NarHash of what it downloads. Turn on
-    /// for a store that refuses unsigned payloads.
+    /// (AWS S3 verifies it, MEGA S4 does not), and nix checks the NarHash of
+    /// what it downloads. Turn on for a store that refuses unsigned payloads.
     #[serde(default)]
     pub sign_payload: bool,
 }
@@ -340,7 +340,7 @@ fn sample_ratio() -> f64 {
     1.0
 }
 
-/// The Pusher's config file (the upload service; not exposed publicly).
+/// The Pusher's config file (the upload service).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PusherConfig {

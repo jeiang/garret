@@ -8,7 +8,7 @@ points at it. Both run on one host over SQLite and an S3-compatible bucket.
 
 | Component | What it does | Who can reach it |
 |---|---|---|
-| Pusher | Accepts pushes, owns the cache's metadata, runs garbage collection | Authenticated; not public |
+| Pusher | Accepts pushes, owns the cache's metadata, runs garbage collection | Authenticated; public only if CI outside your network pushes |
 | Puller | Serves narinfo and NARs to nix | Public |
 | `garret` | The client: push, watch the local store, doctor | Runs on build machines and anywhere you push from |
 | `garret-admin` | Key management, garbage collection, prune, pins, fsck, delete, backup | Runs on the server host |

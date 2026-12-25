@@ -1,4 +1,4 @@
-//! S3 blob storage (MEGA S4 in production, versitygw locally). Spec 03-storage.
+//! S3 blob storage (MEGA S4 in production, versitygw locally).
 
 use std::{
     convert::Infallible,
