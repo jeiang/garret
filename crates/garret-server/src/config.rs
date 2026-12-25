@@ -470,9 +470,6 @@ pub struct PullerConfig {
     /// Internal metrics listener.
     #[serde(default = "puller_metrics_listen")]
     pub metrics_listen: String,
-    /// Browse routes require Pocket ID; narinfo/NAR stay anonymous.
-    /// Absent means the browse API is not served at all.
-    pub browse_oidc: Option<IssuerConfig>,
     /// Skip a last-accessed write if the stored value is newer than this.
     #[serde(default = "bump_debounce")]
     pub bump_debounce_secs: u64,
@@ -505,9 +502,6 @@ impl ServiceConfig for PullerConfig {
                 "presign_ttl_secs must be between 1 and 604800, got {}",
                 self.presign_ttl_secs
             );
-        }
-        if let Some(issuer) = &self.browse_oidc {
-            issuer.validate().context("browse_oidc")?;
         }
         if let Some(telemetry) = &self.telemetry {
             telemetry.validate()?;
@@ -843,22 +837,5 @@ mod puller_validate_tests {
         let mut c = cfg();
         c.telemetry = Some(toml::from_str("").unwrap());
         c.validate().unwrap();
-    }
-
-    #[test]
-    fn browse_oidc_is_validated_at_load() {
-        let issuer = |c: &mut PullerConfig| {
-            c.browse_oidc = Some(crate::testing::dev_issuer("/etc/garret/jwks.json"));
-        };
-        let mut c = cfg();
-        issuer(&mut c);
-        c.validate().unwrap();
-        rejects(
-            |c| {
-                issuer(c);
-                c.browse_oidc.as_mut().unwrap().audience.clear();
-            },
-            "browse_oidc",
-        );
     }
 }

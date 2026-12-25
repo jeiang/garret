@@ -76,6 +76,15 @@ async fn dispatch(request: Request, state: &AppState) -> Response {
     let gc = state.gc.as_deref();
     let result = match request {
         Request::Status => status(state, gc).await,
+        Request::Show { hash } => {
+            db_run(&state.conn, move |conn| {
+                let object = db::get_object(conn, &hash)?;
+                Ok(Response::Show(
+                    object.map(serde_json::to_value).transpose()?,
+                ))
+            })
+            .await
+        }
         Request::GcRun => match gc {
             Some(gc) => gc.run().await.map(|pass| Response::Gc {
                 evicted: pass.evicted,
@@ -111,6 +120,7 @@ async fn dispatch(request: Request, state: &AppState) -> Response {
             })
             .await
         }
+        Request::Pins => db_run(&state.conn, |conn| db::pins(conn).map(Response::Pins)).await,
         Request::Fsck {
             verify_sizes,
             repair,

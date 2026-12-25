@@ -19,8 +19,8 @@ bumps, which eviction ordering needs.
 
 ## Garret Client
 
-The CLI that drives the Pusher: pushing store paths, watching the local Nix
-store, and listing cache contents. Pull never requires it.
+The CLI that drives the Pusher: pushing store paths and watching the local Nix
+store. Pull never requires it.
 
 ## Store Watcher
 

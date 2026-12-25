@@ -1,7 +1,7 @@
 //! SQLite access. The Pusher owns all writes.
 
 use anyhow::{Context, Result};
-use garret_common::{PUSH_GRACE, PUSH_GRACE_HOURS};
+use garret_common::{PUSH_GRACE, PUSH_GRACE_HOURS, admin::Pin};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, TransactionBehavior, named_params, params,
 };
@@ -9,14 +9,14 @@ use rusqlite::{
 /// One cached store path: the unit of content in the cache, keyed by its
 /// store path hash. A row implies its blob; a blob without a row is an orphan
 /// the sweep removes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Object {
     /// 32-char nix-base32 store path hash — the object key, and the blob key
     /// via [`crate::storage::key_for`].
     pub store_path_hash: String,
     /// Full store path, e.g. `/nix/store/<hash>-<name>`.
     pub store_path: String,
-    /// Basename after the hash (`hello-1.0`); indexed for browse search.
+    /// Basename after the hash (`hello-1.0`).
     pub name: String,
     /// Hash of the uncompressed NAR, `sha256:<nix-base32>` — client-claimed,
     /// and verified against the uploaded NAR before the row is written.
@@ -120,9 +120,9 @@ CREATE TABLE IF NOT EXISTS objects (
   last_accessed_at  INTEGER NOT NULL,
   pushed_at         INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS objects_name          ON objects(name);
 CREATE INDEX IF NOT EXISTS objects_last_accessed ON objects(last_accessed_at);
-CREATE INDEX IF NOT EXISTS objects_created       ON objects(created_at DESC, store_path_hash);
+DROP INDEX IF EXISTS objects_name;
+DROP INDEX IF EXISTS objects_created;
 
 CREATE TABLE IF NOT EXISTS object_refs (
   referrer  TEXT NOT NULL REFERENCES objects ON DELETE CASCADE,
@@ -561,6 +561,24 @@ pub fn pin(
 /// so a typo does not look like a successful unpin).
 pub fn unpin(conn: &Connection, name: &str) -> Result<bool> {
     Ok(conn.execute("DELETE FROM pins WHERE name = ?1", params![name])? > 0)
+}
+
+/// Every pin, by name.
+pub fn pins(conn: &Connection) -> Result<Vec<Pin>> {
+    Ok(conn
+        .prepare(
+            "SELECT p.name, o.store_path, p.expires_at
+             FROM pins p JOIN objects o USING (store_path_hash)
+             ORDER BY p.name",
+        )?
+        .query_map([], |row| {
+            Ok(Pin {
+                name: row.get(0)?,
+                store_path: row.get(1)?,
+                expires_at: row.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 /// Removes the row and its refs, and debits the usage counter, in one

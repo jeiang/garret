@@ -700,38 +700,6 @@
       ]
     },
     {
-      "type": "timeseries",
-      "title": "Browse auth failures",
-      "id": 23,
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${ds}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 16,
-        "y": 53
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ops"
-        },
-        "overrides": []
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${ds}"
-          },
-          "expr": "sum by (reason) (rate(garret_browse_auth_failures_total{instance=~\"$instance\"}[5m]))",
-          "legendFormat": "{{reason}}",
-          "refId": "A"
-        }
-      ]
-    },
-    {
       "type": "row",
       "title": "GC and storage",
       "id": 24,

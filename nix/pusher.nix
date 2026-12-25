@@ -145,7 +145,7 @@ in
         Public URL of the Puller, advertised by `/api/v1/discovery` so
         `garret login <pusher-url>` can write a complete client config. The one
         thing the Pusher cannot infer about the deployment. Null means discovery
-        omits it and `garret use`, `list` and `tree` stay unconfigured.
+        omits it and `garret use` stays unconfigured.
       '';
     };
 

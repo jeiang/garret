@@ -187,11 +187,6 @@ listen = "127.0.0.1:$puller_port"
 metrics_listen = "127.0.0.1:$puller_metrics_port"
 db_path = "$root/garret.db"
 bump_debounce_secs = 0
-
-[browse_oidc]
-issuer = "https://dev.garret.test"
-audience = "garret"
-jwks_url = "$root/jwks.json"
 $s3_block
 EOF
 }

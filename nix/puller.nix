@@ -25,8 +25,7 @@ let
       endpoint_url = pusher.s3.endpointUrl;
       path_style = pusher.s3.pathStyle;
     };
-  } // common.telemetrySettings cfg.telemetry
-    // lib.optionalAttrs (cfg.browseOidc != null) { browse_oidc = cfg.browseOidc; };
+  } // common.telemetrySettings cfg.telemetry;
 
   configFile = common.configFile "garret-puller.toml" settings cfg.extraSettings;
 in
@@ -98,22 +97,6 @@ in
     };
 
     telemetry = common.telemetryOptions "puller";
-
-    browseOidc = mkOption {
-      type = types.nullOr (types.submodule {
-        options = {
-          issuer = mkOption { type = types.str; description = "Pocket ID issuer URL."; };
-          audience = mkOption { type = types.str; description = "Audience identifying garret."; };
-          jwks_url = mkOption { type = types.nullOr types.str; default = null; description = "Skips discovery when set."; };
-          allowed_groups = mkOption { type = types.listOf types.str; default = [ ]; description = "Optional group allowlist."; };
-        };
-      });
-      default = null;
-      description = ''
-        Auth for the browse routes only; narinfo and NAR stay anonymous so any
-        machine's nix.conf works untouched. Null means no browse API is served.
-      '';
-    };
   };
 
   config = mkIf cfg.enable (lib.mkMerge [ (common.serviceUser "garret-puller") {

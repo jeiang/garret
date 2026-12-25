@@ -1,7 +1,7 @@
 # Client reference
 
-`garret` is the client. It pushes store paths, watches the local Nix store,
-lists what the cache holds, and diagnoses a broken setup.
+`garret` is the client. It pushes store paths, watches the local Nix store, and
+diagnoses a broken setup.
 
 ## Commands
 
@@ -15,16 +15,10 @@ lists what the cache holds, and diagnoses a broken setup.
 | `garret push [paths…] [-j N] [--dry-run] [--no-upstream-filter]` | Pushes the full closure of each path, minus paths an upstream cache already signs. With no paths and a non-terminal stdin, reads whitespace-separated paths until EOF, so `nix build --print-out-paths \| garret push` works. A path that is not valid in the local store fails the push, naming it |
 | `garret watch-store [--full-sync] [--drain] [--cursor <path>] [--socket <path>]` | Watcher daemon; `--drain` pushes what is left and exits; `--cursor` and `--socket` override `[watch] cursor_path` and `[watch] socket_path` |
 | `garret enqueue [paths…] [--socket <path>]` | Wakes a running `watch-store` to poll now; paths default to `$OUT_PATHS`, for use as nix's `post-build-hook`. Always exits 0 |
-| `garret list [query] [--limit N]` | Searches cache contents; prints full 32-character hashes. `--limit` defaults to 50; when more results remain the output says so, suggesting a larger limit only below the API's cap of 500 |
-| `garret tree <hash\|path>` | Dependency tree for a store hash or store path |
-| `garret pins` | Lists the GC-exempt pins set with `garret-admin pin` |
 | `garret completions <shell>` | Prints a bash, zsh or fish completion script |
 
 `--config <path>` is global and overrides the config file for every command that
 loads one.
-
-`list`, `tree` and `pins` read the Puller's browse API, which requires sign-in
-and returns 404 on every path when `browse_oidc` is unset on the Puller.
 
 ## Configuration
 
@@ -39,7 +33,7 @@ edits `$XDG_CONFIG_HOME/nix/nix.conf` with the same fallback.
 | `zstd_level` | 3 |
 | `max_retries` | 5 |
 | `upload_idle_secs` | 300 |
-| `puller_endpoint` | unset; `use`, `list`, `tree`, `pins` and doctor's `pull` check need it |
+| `puller_endpoint` | unset; `use` and doctor's `pull` check need it |
 | `public_keys` | `[]`; `garret use` needs at least one |
 | `upstream_keys` | `["cache.nixos.org-1"]` |
 | `[oidc] audience` | required |
@@ -149,12 +143,11 @@ reading the body.
 
 ## JSON output
 
-`--json` is accepted globally but honoured only by `list`, `tree`, `pins`,
-`whoami`, `doctor` and `push`. `login`, `logout` and `use` ignore it and print
-human text to stdout.
+`--json` is accepted globally but honoured only by `whoami`, `doctor` and
+`push`. `login`, `logout` and `use` ignore it and print human text to stdout.
 
-`list` and `tree` emit the browse API's JSON verbatim. `whoami` and `doctor`
-each emit one object. `push` emits NDJSON, one event per line:
+`whoami` and `doctor` each emit one object. `push` emits NDJSON, one event per
+line:
 
 ```
 {"event":"negotiated","closure":312,"upstream":118,"missing":47,"nar_bytes":4021374976}
@@ -225,8 +218,7 @@ been uploaded.
 ### Hook setup
 
 `post-build-hook` takes a bare program with no arguments, so it cannot name
-`garret enqueue` directly. The NixOS module wires a wrapper automatically
-whenever the watcher is enabled. Elsewhere, write one:
+`garret enqueue` directly. Write a wrapper:
 
 ```sh
 #!/bin/sh

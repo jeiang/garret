@@ -7,7 +7,6 @@
 #![warn(missing_docs)]
 
 mod auth;
-mod browse;
 mod config;
 mod db;
 mod inflight;

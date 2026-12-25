@@ -16,6 +16,11 @@ pub const DEFAULT_ADMIN_SOCKET: &str = "/run/garret/admin.sock";
 pub enum Request {
     /// Object count, usage against quota, uploads in flight.
     Status,
+    /// One object's metadata, the subject that pushed it included.
+    Show {
+        /// 32-character store-path hash.
+        hash: String,
+    },
     /// Trigger an eviction pass now rather than waiting for the timer.
     GcRun,
     /// Re-sign every object with the currently configured keys — the backfill
@@ -47,6 +52,9 @@ pub enum Request {
         /// The pin's name.
         name: String,
     },
+    /// Every pin, by name. Expired ones too: hiding them would hide why their
+    /// closures were evicted.
+    Pins,
     /// Audit row ⇔ blob consistency, and optionally repair it.
     Fsck {
         /// Compare `file_size` against the S3 object's size for hashes with
@@ -115,6 +123,8 @@ pub enum Response {
         /// Uploads currently being received.
         uploads_in_flight: usize,
     },
+    /// The object's row as JSON; `None` when the cache does not hold it.
+    Show(Option<serde_json::Value>),
     /// One eviction pass's outcome.
     Gc {
         /// Objects evicted by this pass.
@@ -153,6 +163,8 @@ pub enum Response {
         /// typo does not look like a successful unpin.
         removed: bool,
     },
+    /// Every pin.
+    Pins(Vec<Pin>),
     /// Audit findings and repairs.
     Fsck(FsckReport),
     /// What was, or on a dry run would be, pruned.
@@ -179,6 +191,17 @@ pub enum Response {
         /// Human-readable description of what went wrong.
         message: String,
     },
+}
+
+/// One GC-exempt root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pin {
+    /// Operator-chosen pin name.
+    pub name: String,
+    /// Full store path of the pinned root.
+    pub store_path: String,
+    /// Unix time the pin stops protecting; `None` = permanent.
+    pub expires_at: Option<i64>,
 }
 
 /// What [`Request::Fsck`] found and repaired.

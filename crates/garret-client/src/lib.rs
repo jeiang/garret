@@ -1,10 +1,9 @@
 //! Client library behind the `garret` CLI: token acquisition, the push path,
-//! the store watcher and the browse and diagnosis commands.
+//! the store watcher and the diagnosis commands.
 
 #![warn(missing_docs)]
 
 pub mod auth;
-pub mod browse;
 pub mod config;
 pub mod discovery;
 pub mod doctor;

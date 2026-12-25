@@ -9,8 +9,8 @@ points at it. Both run on one host over SQLite and an S3-compatible bucket.
 | Component | What it does | Who can reach it |
 |---|---|---|
 | Pusher | Accepts pushes, owns the cache's metadata, runs garbage collection | Authenticated; not public |
-| Puller | Serves narinfo and NARs to nix, and the browse API behind `garret list`, `tree` and `pins` | Public; browse requires sign-in and is absent when `browse_oidc` is unset |
-| `garret` | The client: push, watch the local store, list, doctor | Runs on build machines and anywhere you push from |
+| Puller | Serves narinfo and NARs to nix | Public |
+| `garret` | The client: push, watch the local store, doctor | Runs on build machines and anywhere you push from |
 | `garret-admin` | Key management, garbage collection, prune, pins, fsck, delete, backup | Runs on the server host |
 
 ## Topology

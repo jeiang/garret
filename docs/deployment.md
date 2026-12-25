@@ -1,9 +1,8 @@
 # Deployment
 
-Garret runs as two systemd services on one NixOS host, plus an optional store
-watcher on build machines. The NixOS modules generate the service config from
-typed options; a hand-written config works too, and the binaries check the same
-ranges at startup.
+Garret runs as two systemd services on one NixOS host. The NixOS modules generate
+the service config from typed options; a hand-written config works too, and the
+binaries check the same ranges at startup.
 
 ## Modules
 
@@ -11,7 +10,6 @@ ranges at startup.
 |---|---|
 | `services.garret.pusher` | The Pusher, and puts `garret-admin` on the system `PATH` |
 | `services.garret.puller` | The Puller; requires the Pusher's module |
-| `services.garret.watcher` | The store watcher, and wires `post-build-hook` to it |
 
 The Puller has no database path, store directory or bucket options of its own:
 it serves the Pusher's database and bucket on the same host, so it takes them
@@ -87,16 +85,11 @@ Each entry in `oidc` takes `issuer`, `audience`, `extra_audiences`, `client_id`,
 | `dbReadBudgetMs` | positive int or null | `null` |
 | `presignBudgetMs` | positive int or null | `null` |
 | `s3.credentialsFile` | path | required |
-| `browseOidc` | submodule or null | `null`: no browse API |
 | `telemetry.enable` | bool | `false` |
 | `telemetry.endpoint` | string or null | `null`: `http://127.0.0.1:4318` |
 | `telemetry.serviceName` | string or null | `null`: `garret-puller` |
 | `telemetry.sampleRatio` | number or null | `null`: `1.0` |
 | `extraSettings` | TOML | `{}` |
-
-`browseOidc` takes `issuer`, `audience`, `jwks_url` and `allowed_groups`. When
-it is unset the browse API is not served at all: every browse path returns 404.
-Any configured issuer is accepted there; it need not be Pocket ID.
 
 Give the Puller its own S3 key limited to `GetObject`. A presigned URL carries
 exactly the authority of the key that signed it, so the Pusher's key would hand
@@ -121,34 +114,6 @@ services.garret.puller.telemetry = {
 Spans go to `<endpoint>/v1/traces` over OTLP/HTTP. The service reaches the
 collector over the network, which the unit sandbox already allows. See
 [Operations](operations.md#tracing) for what is traced and what is not.
-
-## Watcher options
-
-| Option | Type | Default |
-|---|---|---|
-| `enable` | bool | `false` |
-| `package` | package | `garret` |
-| `endpoint` | string | required |
-| `oidc.issuer` | string | required |
-| `oidc.clientId` | string | required |
-| `oidc.clientSecretFile` | path | required |
-| `oidc.audience` | string | required |
-| `oidc.resource` | string or null | `null`: not sent |
-| `nixDb` | string or null | `null`: the system database |
-| `cursorPath` | string | `/var/lib/garret/watcher-cursor` |
-| `pollIntervalSeconds` | positive int or null | `null` |
-| `jobs` | positive int or null | `null` |
-| `zstdLevel` | int or null | `null` |
-| `maxRetries` | int or null | `null` |
-| `maxAttempts` | positive int or null | `null` |
-| `socketPath` | string | `/run/garret/watch.sock` |
-| `fullSync` | bool | `false` |
-| `filters.upstreamKeys` | list or null | `null`: the client-wide list applies |
-| `filters.excludePatterns` | list of strings | `[]` |
-| `extraSettings` | TOML | `{}` |
-
-Enabling the watcher also sets `nix.settings.post-build-hook` to a wrapper that
-runs `garret enqueue`, so a build wakes the watcher the moment it finishes.
 
 ## Authentication
 
@@ -212,11 +177,10 @@ last batch of spans is flushed on the way out. The units set no `KillMode` or
 `TimeoutStopSec`, so systemd's defaults apply: `SIGTERM` first, then `SIGKILL`
 after 90 seconds, which is longer than either drain.
 
-All three units share one sandbox: an empty capability bounding set,
+Both units share one sandbox: an empty capability bounding set,
 `NoNewPrivileges`, `ProtectSystem=strict` with only the unit's own state
 writable, `ProtectHome`, private `/tmp` and `/dev`, `MemoryDenyWriteExecute`,
-and a system-call filter. The watcher runs as root with no capabilities,
-because everything it touches is root-owned or world-accessible.
+and a system-call filter.
 
 Size the Pusher's `MemoryMax` at no less than `2 × maxInFlightBytes +
 maxConcurrentUploads × 8 MiB + ~1 MiB × maxConcurrentUploads`, plus headroom for
@@ -254,15 +218,7 @@ hand-written config gets the same startup checks.
 ## Raw settings
 
 `extraSettings` is raw TOML merged recursively over the generated config, for
-keys without a typed option. For example, extra audiences and a client id on the
-browse API:
-
-```nix
-services.garret.puller.extraSettings.browse_oidc = {
-  extra_audiences = [ "garret-browse" ];
-  client_id = "garret-browse";
-};
-```
+keys without a typed option.
 
 Secrets — S3 credentials, signing keys, OIDC client secrets — are file paths,
 never values in the nix store.

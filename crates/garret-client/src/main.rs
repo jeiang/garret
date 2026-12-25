@@ -5,8 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
-use garret_client::{auth, browse, config, discovery, doctor, http, nixconf, push, watcher};
-use garret_common::wire;
+use garret_client::{auth, config, discovery, doctor, http, nixconf, push, watcher};
 use indicatif::MultiProgress;
 use serde_json::json;
 
@@ -95,21 +94,6 @@ enum Command {
         #[arg(long, default_value = garret_client::config::DEFAULT_SOCKET_PATH)]
         socket: String,
     },
-    /// Search the cache contents
-    List {
-        /// Substring to match against store path names; omit to list everything
-        query: Option<String>,
-        /// Maximum number of Objects to print
-        #[arg(long, default_value_t = wire::DEFAULT_LIMIT)]
-        limit: usize,
-    },
-    /// Print an object's dependency tree
-    Tree {
-        /// Store hash (32 characters) or store path of the Object
-        hash: String,
-    },
-    /// List GC-exempt pins (set with `garret-admin pin`)
-    Pins,
     /// Emit a shell completion script
     Completions {
         /// Shell to generate the script for
@@ -247,67 +231,6 @@ async fn main() -> Result<()> {
         }
 
         Command::Enqueue { paths, socket } => enqueue(paths, &socket).await,
-
-        Command::List { query, limit } => {
-            let cfg = load()?;
-            let limit_param = limit.to_string();
-            let mut params = vec![("limit", limit_param.as_str())];
-            params.extend(query.as_deref().map(|q| ("q", q)));
-            let render = |page: wire::Page| print!("{}", browse::render_page(&page, limit));
-            show(
-                &cfg,
-                &http,
-                wire::OBJECTS,
-                &params,
-                cli.json,
-                "the object list",
-                render,
-            )
-            .await?;
-        }
-
-        Command::Tree { hash } => {
-            let cfg = load()?;
-            let hash = garret_common::parse_store_hash(&hash).with_context(|| {
-                format!("`{hash}` is not a 32-character store hash or a store path")
-            })?;
-            let route = wire::with_hash(wire::OBJECT_TREE, hash);
-            let render = |tree: wire::TreeNode| {
-                let mut out = String::new();
-                browse::render(&tree, 0, &mut out);
-                print!("{out}");
-            };
-            show(
-                &cfg,
-                &http,
-                &route,
-                &[],
-                cli.json,
-                "the dependency tree",
-                render,
-            )
-            .await?;
-        }
-
-        Command::Pins => {
-            let cfg = load()?;
-            let render = |pins: Vec<wire::Pin>| {
-                print!("{}", browse::render_pins(&pins, garret_common::unix_now()));
-                if pins.is_empty() {
-                    eprintln!("no pins");
-                }
-            };
-            show(
-                &cfg,
-                &http,
-                wire::PINS,
-                &[],
-                cli.json,
-                "the pin list",
-                render,
-            )
-            .await?;
-        }
     }
     Ok(())
 }
@@ -504,36 +427,6 @@ fn use_cache(cfg: &config::Config, print: bool) -> Result<()> {
             nixconf::nixos_snippet(puller, &cfg.public_keys)
         );
     }
-    Ok(())
-}
-
-/// `list`/`tree`/`pins`: one GET of `route` on the Puller. `--json` prints
-/// the answer verbatim; otherwise it is parsed as `T` and rendered.
-async fn show<T: serde::de::DeserializeOwned>(
-    cfg: &config::Config,
-    http: &reqwest::Client,
-    route: &str,
-    params: &[(&str, &str)],
-    as_json: bool,
-    what: &str,
-    render: impl FnOnce(T),
-) -> Result<()> {
-    let puller = cfg
-        .puller_endpoint
-        .as_deref()
-        .context("set `puller_endpoint` in the config: list/tree/pins query the Puller")?;
-    let token = auth::TokenSource::for_config(http, cfg)?.get().await?;
-    let mut url = reqwest::Url::parse(&format!("{puller}{route}"))
-        .with_context(|| format!("building the URL for {what}"))?;
-    if !params.is_empty() {
-        url.query_pairs_mut().extend_pairs(params);
-    }
-    let raw = browse::get(http, url, &token, what).await?;
-    if as_json {
-        println!("{raw}");
-        return Ok(());
-    }
-    render(serde_json::from_value(raw).with_context(|| format!("parsing {what}"))?);
     Ok(())
 }
 
