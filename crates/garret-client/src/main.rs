@@ -408,10 +408,7 @@ mod tests {
     #[test]
     fn argv_wins_over_the_whitespace_separated_fallback() {
         let argv = vec!["/nix/store/aaa-x".to_owned()];
-        assert_eq!(
-            paths_or_stdin(argv.clone(), Some("/nix/store/bbb-y")),
-            argv
-        );
+        assert_eq!(paths_or_stdin(argv.clone(), Some("/nix/store/bbb-y")), argv);
         assert_eq!(
             paths_or_stdin(vec![], Some(" /nix/store/aaa-x  /nix/store/bbb-y ")),
             ["/nix/store/aaa-x", "/nix/store/bbb-y"]
