@@ -9,9 +9,7 @@ use std::{
 };
 
 use crate::{
-    auth::{self, Authenticator, Rejection},
-    browse,
-    config::{IssuerConfig, PullerConfig},
+    config::PullerConfig,
     db, metrics as garret_metrics, narinfo,
     storage::{self, Storage},
 };
@@ -25,10 +23,9 @@ use axum::{
 };
 use garret_common::{is_store_hash, unix_now, wire};
 use parking_lot::Mutex;
-use serde::Deserialize;
 
-/// A database connection: sync rusqlite behind a tokio Mutex. Bump flushes and
-/// browse queries wait for it asynchronously ([`on_conn`]).
+/// The bump flush's database connection: sync rusqlite behind a tokio Mutex,
+/// waited for asynchronously ([`on_conn`]).
 type Conn = Arc<tokio::sync::Mutex<rusqlite::Connection>>;
 
 /// The pull-path connection, owned by one thread that runs reads in the order
@@ -54,13 +51,11 @@ impl PullReader {
 }
 
 /// The Puller's database connections, opened together once the Pusher has
-/// created the database. Separate connections, so neither a bump flush
-/// waiting on a Pusher write nor a slow browse query ever holds up
-/// a pull-path read.
+/// created the database. Separate connections, so a bump flush waiting on a
+/// Pusher write never holds up a pull-path read.
 struct Db {
     pull: PullReader,
     bump: Conn,
-    browse: Conn,
 }
 
 struct AppState {
@@ -238,12 +233,6 @@ async fn flush_bumps(state: Arc<AppState>, conn: Conn) {
     }
 }
 
-/// How long a browse request may take, queueing included, before it answers
-/// 503. Only there so requests cannot pile up behind a slow one without end:
-/// browse is interactive and rare, and a slow query delays only other
-/// browse requests.
-const BROWSE_BUDGET: Duration = Duration::from_secs(10);
-
 /// How long a deep-readiness answer is reused. However hard `/ready/deep`
 /// is hit, it costs at most one S3 read per window.
 const READ_PROBE_TTL: Duration = Duration::from_secs(30);
@@ -411,27 +400,6 @@ fn pull_routes() -> Router<Arc<AppState>> {
         )
 }
 
-/// Browse routes are the only authenticated surface here, and they are
-/// simply absent when no issuer is configured. `route_layer` keeps
-/// the auth check off unmatched paths, which stay a plain 404.
-fn browse_routes(issuer: Option<&IssuerConfig>) -> Result<Router<Arc<AppState>>> {
-    let Some(issuer) = issuer else {
-        tracing::info!("no browse_oidc configured: the browse API is not served");
-        return Ok(Router::new());
-    };
-    let auth = Arc::new(Authenticator::new(vec![issuer.clone()])?);
-    Ok(Router::new()
-        .route(wire::OBJECTS, get(list_objects))
-        .route(wire::OBJECT, get(object_detail))
-        .route(wire::OBJECT_TREE, get(object_tree))
-        .route(wire::OBJECT_REFERRERS, get(object_referrers))
-        .route(wire::PINS, get(list_pins))
-        .route_layer(axum::middleware::from_fn_with_state(
-            auth,
-            require_browse_oidc,
-        )))
-}
-
 /// Runs the Puller with the config file named by the first argument, until
 /// SIGTERM or SIGINT.
 #[tokio::main]
@@ -467,11 +435,9 @@ pub async fn main() -> Result<()> {
                     pull.busy_timeout(state.db_read_budget)?;
                     let bump = db::open(&db_path, false)?;
                     bump.busy_timeout(BUMP_BUSY_TIMEOUT)?;
-                    let conn = |conn| Arc::new(tokio::sync::Mutex::new(conn));
                     let db = Db {
                         pull: PullReader::start(pull),
-                        bump: conn(bump),
-                        browse: conn(db::open(&db_path, false)?),
+                        bump: Arc::new(tokio::sync::Mutex::new(bump)),
                     };
                     let bump = db.bump.clone();
                     state
@@ -495,7 +461,6 @@ pub async fn main() -> Result<()> {
     });
 
     let store_dir = cfg.store_dir.clone();
-    let browse_routes = browse_routes(cfg.browse_oidc.as_ref())?;
 
     let app = Router::new()
         .route(
@@ -516,7 +481,6 @@ pub async fn main() -> Result<()> {
         )
         .route("/ready/deep", get(ready_deep))
         .merge(pull_routes())
-        .merge(browse_routes)
         .layer(axum::middleware::from_fn(garret_metrics::track_http))
         .with_state(state);
     // Only with a collector attached: the middleware allocates a span name
@@ -726,120 +690,15 @@ async fn nar_redirect(state: &AppState, file: &str) -> Outcome {
     Outcome::Hit(Redirect::temporary(&url).into_response())
 }
 
-async fn require_browse_oidc(
-    State(authenticator): State<Arc<Authenticator>>,
-    mut request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
-    match auth::bearer(&authenticator, request.headers()).await {
-        Ok(subject) => {
-            request.extensions_mut().insert(subject);
-            next.run(request).await
-        }
-        Err(rejection) => {
-            let reason = match rejection.reason() {
-                None => "missing_bearer",
-                Some(logged) => {
-                    // Debug, not warn: browse is a public surface and any
-                    // client can flood this line.
-                    tracing::debug!("rejected browse token: {logged}");
-                    "token_rejected"
-                }
-            };
-            metrics::counter!("garret_browse_auth_failures_total", "reason" => reason).increment(1);
-            let body = match &rejection {
-                Rejection::Refused(_) => "not authorized",
-                Rejection::Missing | Rejection::Invalid(_) => "unauthorized",
-            };
-            rejection.respond(body)
-        }
-    }
-}
-
-/// A malformed `cursor` (or `limit`) fails extraction: a `400`.
-#[derive(Debug, Deserialize)]
-struct ListQuery {
-    q: Option<String>,
-    #[serde(default = "default_limit")]
-    limit: usize,
-    cursor: Option<browse::Cursor>,
-}
-
-fn default_limit() -> usize {
-    wire::DEFAULT_LIMIT
-}
-
-#[tracing::instrument(name = "browse.query", level = "debug", skip_all, fields(endpoint = %endpoint))]
-async fn run_browse<T, F>(state: &AppState, endpoint: &'static str, read: F) -> Response
-where
-    F: FnOnce(&rusqlite::Connection) -> anyhow::Result<Option<T>> + Send + 'static,
-    T: serde::Serialize + Send + 'static,
-{
-    let Some(db) = state.db() else {
-        return unavailable();
-    };
-    metrics::counter!("garret_browse_requests_total", "endpoint" => endpoint).increment(1);
-    let query = on_conn(db.browse.clone(), "browse", move |conn| read(conn));
-    match tokio::time::timeout(BROWSE_BUDGET, query).await {
-        Ok(Ok(Some(value))) => axum::Json(value).into_response(),
-        Ok(Ok(None)) => StatusCode::NOT_FOUND.into_response(),
-        Ok(Err(e)) => {
-            tracing::error!("browse {endpoint}: {e:#}");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
-        Err(_elapsed) => {
-            tracing::warn!("browse {endpoint}: over its {BROWSE_BUDGET:?} budget");
-            (StatusCode::SERVICE_UNAVAILABLE, "browse query timed out").into_response()
-        }
-    }
-}
-
-async fn list_objects(
-    State(state): State<Arc<AppState>>,
-    axum::extract::Query(query): axum::extract::Query<ListQuery>,
-) -> Response {
-    run_browse(&state, "objects", move |conn| {
-        browse::list(conn, query.q.as_deref(), query.limit, query.cursor.as_ref()).map(Some)
-    })
-    .await
-}
-
-async fn object_detail(State(state): State<Arc<AppState>>, Path(hash): Path<String>) -> Response {
-    run_browse(&state, "object", move |conn| browse::object(conn, &hash)).await
-}
-
-async fn object_tree(State(state): State<Arc<AppState>>, Path(hash): Path<String>) -> Response {
-    run_browse(&state, "tree", move |conn| {
-        browse::tree(conn, &hash, browse::TREE_DEPTH)
-    })
-    .await
-}
-
-async fn object_referrers(
-    State(state): State<Arc<AppState>>,
-    Path(hash): Path<String>,
-) -> Response {
-    run_browse(&state, "referrers", move |conn| {
-        browse::referrers(conn, &hash).map(Some)
-    })
-    .await
-}
-
-async fn list_pins(State(state): State<Arc<AppState>>) -> Response {
-    run_browse(&state, "pins", |conn| browse::pins(conn).map(Some)).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testing::{object, scratch_dir, unreachable_storage};
 
-    fn wrap(conn: rusqlite::Connection) -> Conn {
-        Arc::new(tokio::sync::Mutex::new(conn))
-    }
-
     fn conn() -> Conn {
-        wrap(rusqlite::Connection::open_in_memory().unwrap())
+        Arc::new(tokio::sync::Mutex::new(
+            rusqlite::Connection::open_in_memory().unwrap(),
+        ))
     }
 
     fn pull_reader() -> PullReader {
@@ -1049,42 +908,6 @@ mod tests {
         assert_eq!(flush(&state).await, 0);
     }
 
-    /// A slow browse query (a big tree walk, a full-scan search) must not
-    /// delay a narinfo read: it runs on its own connection, and off the
-    /// async worker, which with one runtime thread would stall every request.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_slow_browse_query_does_not_delay_pull_reads() {
-        let mut conn = db::open(":memory:", true).unwrap();
-        db::migrate(&conn).unwrap();
-        let hash = "a".repeat(32);
-        db::insert_object(&mut conn, &object(&hash), 1000).unwrap();
-        let state = state_with_db(conn).await;
-
-        let (running_tx, running_rx) = tokio::sync::oneshot::channel();
-        let (release, gate) = std::sync::mpsc::channel();
-        let slow = tokio::spawn({
-            let state = state.clone();
-            async move {
-                run_browse(&state, "tree", move |_| {
-                    running_tx.send(()).unwrap();
-                    wedge(&gate).map(Some)
-                })
-                .await
-            }
-        });
-        running_rx.await.unwrap();
-
-        let app = pull_routes().with_state(state);
-        let served = request(&app, &format!("/{hash}.narinfo")).await;
-        let _ = release.send(());
-        assert_eq!(
-            served.status(),
-            StatusCode::OK,
-            "the narinfo read waited on the browse query"
-        );
-        assert_eq!(slow.await.unwrap().status(), StatusCode::OK);
-    }
-
     /// A client that disconnects mid-probe cancels its handler. That must not
     /// leave the cache empty, or a loop of abandoned requests would cost one
     /// S3 read each instead of one per TTL.
@@ -1145,7 +968,6 @@ mod tests {
         let db = Db {
             pull: PullReader::start(pull),
             bump: conn(),
-            browse: conn(),
         };
         assert!(state.db.set(db).is_ok());
         state
@@ -1209,60 +1031,6 @@ mod tests {
             r#"garret_nar_requests_total{outcome="miss"} 1"#,
         ] {
             assert!(rendered.contains(line), "{line} not in:\n{rendered}");
-        }
-    }
-
-    /// Browse auth wraps only the browse routes: an unmatched path is a plain
-    /// 404, not a 401 that counts as a browse auth failure.
-    #[tokio::test]
-    async fn browse_auth_leaves_unmatched_paths_a_plain_404() {
-        let issuer = crate::testing::dev_issuer("unused");
-        let app = pull_routes()
-            .merge(browse_routes(Some(&issuer)).unwrap())
-            .with_state(state().await);
-        for uri in ["/a/b", "/"] {
-            let res = request(&app, uri).await;
-            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{uri}");
-            assert!(res.headers().get(header::WWW_AUTHENTICATE).is_none());
-        }
-        let res = request(&app, wire::OBJECTS).await;
-        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    /// A cursor the listing never handed out is a 400, not a silent restart
-    /// at page 1.
-    #[tokio::test]
-    async fn a_malformed_browse_cursor_is_a_400() {
-        use crate::testing::{DEV_ISSUER, dev_issuer, jwks_file, sign};
-        use tower::ServiceExt;
-
-        let jwks = jwks_file();
-        let state = state().await;
-        let browse_conn = db::open(":memory:", true).unwrap();
-        db::migrate(&browse_conn).unwrap();
-        let db = Db {
-            pull: pull_reader(),
-            bump: conn(),
-            browse: wrap(browse_conn),
-        };
-        assert!(state.db.set(db).is_ok());
-        let app = browse_routes(Some(&dev_issuer(jwks.path())))
-            .unwrap()
-            .with_state(state);
-        let token = sign(&format!(
-            r#"{{"iss":"{DEV_ISSUER}","sub":"me","aud":"garret","exp":4102444800}}"#
-        ));
-        for (cursor, status) in [
-            ("garbage", StatusCode::BAD_REQUEST),
-            ("x:abc", StatusCode::BAD_REQUEST),
-            ("100:abc", StatusCode::OK),
-        ] {
-            let req = axum::http::Request::get(format!("{}?cursor={cursor}", wire::OBJECTS))
-                .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                .body(axum::body::Body::empty())
-                .unwrap();
-            let res = app.clone().oneshot(req).await.unwrap();
-            assert_eq!(res.status(), status, "{cursor}");
         }
     }
 }

@@ -11,7 +11,7 @@ use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use clap::{Parser, Subcommand};
 use garret_common::{
     PUSH_GRACE_HOURS,
-    admin::{DEFAULT_ADMIN_SOCKET, FsckReport, Repair, Request, Response},
+    admin::{DEFAULT_ADMIN_SOCKET, FsckReport, Pin, Repair, Request, Response},
     human_bytes, unix_now,
 };
 use tokio::{
@@ -36,6 +36,13 @@ enum Command {
     Key(KeyCommand),
     /// Object count, usage against quota, uploads in flight
     Status,
+    /// Print one object's metadata as JSON, the subject that pushed it included
+    Show {
+        /// Its store-path hash (the 32 characters before the first `-`), or
+        /// the store path itself
+        #[arg(value_parser = parse_store_hash)]
+        hash: String,
+    },
     /// Trigger a GC pass now
     #[command(name = "gc")]
     Gc {
@@ -55,8 +62,8 @@ enum Command {
             value_parser = parse_store_hash
         )]
         hashes: Vec<String>,
-        /// Select every object this subject pushed (`<issuer>#<sub>`, as the
-        /// browse API's `pushed_by` shows it) instead of naming hashes
+        /// Select every object this subject pushed (`<issuer>#<sub>`, as
+        /// `show` prints it in `pushed_by`) instead of naming hashes
         #[arg(long)]
         pushed_by: Option<String>,
         /// Only objects first pushed at or after this: a UTC date
@@ -81,6 +88,8 @@ enum Command {
     },
     /// Remove a pin by name
     Unpin { name: String },
+    /// List the pins, expired ones included
+    Pins,
     /// Audit row ⇔ blob consistency; dry-run by default
     Fsck {
         /// Delete dangling rows and size-mismatched rows
@@ -181,6 +190,12 @@ async fn main() -> Result<()> {
                 }
                 println!("uploads in flight: {uploads_in_flight}");
             }
+            other => return Err(unexpected(other)),
+        },
+
+        Command::Show { hash } => match request(&cli.socket, Request::Show { hash }).await? {
+            Response::Show(Some(object)) => println!("{object:#}"),
+            Response::Show(None) => bail!("not in the cache"),
             other => return Err(unexpected(other)),
         },
 
@@ -302,6 +317,11 @@ async fn main() -> Result<()> {
             other => return Err(unexpected(other)),
         },
 
+        Command::Pins => match request(&cli.socket, Request::Pins).await? {
+            Response::Pins(pins) => print_pins(&pins),
+            other => return Err(unexpected(other)),
+        },
+
         Command::Fsck {
             repair,
             verify_sizes,
@@ -377,6 +397,18 @@ fn print_listing(dry_run: bool, basenames: &[String], bytes_freed: i64) {
         basenames.len(),
         human_bytes(bytes_freed)
     );
+}
+
+fn print_pins(pins: &[Pin]) {
+    let now = unix_now();
+    for pin in pins {
+        let expiry = match pin.expires_at {
+            None => "permanent".to_owned(),
+            Some(at) if at <= now => "expired".to_owned(),
+            Some(at) => format!("expires at {at}"),
+        };
+        println!("{:<20} {} ({expiry})", pin.name, pin.store_path);
+    }
 }
 
 fn print_fsck_report(report: &FsckReport, repair: bool) {

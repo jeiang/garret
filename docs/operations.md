@@ -48,12 +48,13 @@ A pin is a GC-exempt root that protects its whole closure.
 ```
 garret-admin pin <name> <hash> [--expires <duration>]
 garret-admin unpin <name>
+garret-admin pins
 ```
 
 Pinning a hash the cache does not hold is a hard error. An expired pin simply
-stops matching; nothing sweeps it. Pinned bytes still count against the quota,
-so a quota made entirely of live pins shows up as the alarm above rather than
-silent thrashing.
+stops matching; nothing sweeps it, and `pins` still lists it. Pinned bytes still
+count against the quota, so a quota made entirely of live pins shows up as the
+alarm above rather than silent thrashing.
 
 ## Prune
 
@@ -82,9 +83,9 @@ garret-admin delete --pushed-by <subject> [--since <YYYY-MM-DD|age>] [--apply]
 Removes objects unconditionally, row then blob, whatever still references them.
 Without `--apply` it lists what would go.
 
-`--pushed-by` is the incident-response form: it takes a subject as the browse
-API shows it (`<issuer>#<sub>`) and selects every object that subject first
-pushed at or after the cutoff.
+`--pushed-by` is the incident-response form: it takes a subject
+(`<issuer>#<sub>`, as `garret-admin show` prints it) and selects every object
+that subject first pushed at or after the cutoff.
 
 Wherever a command takes a `<hash>`, it also accepts the store path
 (`/nix/store/<hash>-<name>` or `<hash>-<name>`). Any other argument is rejected
@@ -121,6 +122,13 @@ garret-admin status
 
 Prints the object count, usage against the quota, and the number of in-flight
 uploads.
+
+```
+garret-admin show <hash>
+```
+
+Prints one object's metadata as JSON: store path, hashes, sizes, references,
+signatures, and `pushed_by`, the subject that pushed it.
 
 ## Backup and restore
 
@@ -254,8 +262,6 @@ byte:
 - `upload` and `blob.store` — the Pusher's push phases; `blob.bytes` is
   recorded once the Blob is stored.
 - `narinfo.serve` and `nar.redirect` — the Puller's two public paths.
-- `browse.query` — the Puller's authenticated browse queries, with the
-  endpoint they hit.
 - `db.call` and the `db.*` query spans — SQLite, with `db.lock_wait_ms`
   separating the wait for the connection from the query itself.
 - `s3.request` (per S3 call, `s3.operation` names it) under `s3.put`,
@@ -269,9 +275,9 @@ byte:
   candidate loop under one `gc.evict.candidates` span.
 
 The Pusher's `negotiation` and `upload` spans carry the caller's OIDC subject
-as `issuer#sub` — the same identity the browse API and `garret-admin
---pushed-by` show. It is exported to the collector, so treat the collector as
-holding deployment identities.
+as `issuer#sub` — the identity `garret-admin show` prints and
+`delete --pushed-by` takes. It is exported to the collector, so treat the
+collector as holding deployment identities.
 
 Export failures — a collector that is down or unreachable — are logged and the
 spans are dropped. They never block a request: the batch processor exports on

@@ -31,7 +31,7 @@ pub struct Config {
     /// on an upload the server is still willing to wait for.
     #[serde(default = "upload_idle_secs")]
     pub upload_idle_secs: NonZeroU64,
-    /// Puller base URL — `list` and `tree` query the browse API, not the Pusher.
+    /// Puller base URL, which `garret use` points nix at.
     pub puller_endpoint: Option<String>,
     /// The cache's signing keys, public halves, as `garret use` writes them into
     /// `trusted-public-keys`. Plural because the Pusher signs every object with

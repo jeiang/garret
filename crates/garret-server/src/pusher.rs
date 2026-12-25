@@ -148,7 +148,7 @@ pub async fn main() -> Result<()> {
         if cfg.puller_endpoint.is_none() {
             tracing::warn!(
                 "no `puller_endpoint`: /api/v1/discovery omits it and \
-                 `garret use`, `list` and `tree` stay unconfigured"
+                 `garret use` stays unconfigured"
             );
         }
         serde_json::to_string(&Discovery {
@@ -1146,7 +1146,7 @@ mod tests {
     /// The 401/403 split is `auth::bearer`'s; the Pusher's part is the JSON
     /// body for the 403.
     #[tokio::test]
-    async fn a_policy_refusal_answers_the_spec_04_body() {
+    async fn a_policy_refusal_answers_json() {
         use tower::ServiceExt;
         let jwks = crate::testing::jwks_file();
         let mut state = Arc::into_inner(test_state(open_db()).await).unwrap();

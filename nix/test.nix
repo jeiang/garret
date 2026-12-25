@@ -1,8 +1,7 @@
-# NixOS VM test for the service modules. `cache` runs the
-# Pusher and the Puller as separate users sharing the database,
-# over a local versitygw; `builder` runs the store watcher. A path goes all the
-# way round, under every unit's systemd sandbox: the watcher pushes it through
-# the nix daemon, the Pusher stores it, the Puller serves it back.
+# NixOS VM test for the service modules: the Pusher and the Puller as separate
+# users sharing the database, over a local versitygw. A path goes all the way
+# round, under both units' systemd sandboxes: the client pushes it, the Pusher
+# stores it, the Puller serves it back.
 self:
 { pkgs, ... }:
 
@@ -14,9 +13,7 @@ let
     ${packages.garret-admin}/bin/garret-admin key generate garret-test-1 $out
   '';
 
-  # The stand-in OIDC issuer (on `builder`, where the watcher asks it for a
-  # token): a JWKS for the Pusher, and one long-lived token it signed that
-  # every token request gets.
+  # The stand-in OIDC issuer: a JWKS for the Pusher, and one long-lived token.
   issuerUrl = "http://127.0.0.1:8090";
   oidc = pkgs.runCommand "garret-test-oidc"
     { nativeBuildInputs = [ (pkgs.python3.withPackages (ps: [ ps.pyjwt ps.cryptography ])) ]; }
@@ -30,37 +27,10 @@ let
       jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key()))
       jwk.update({"kid": "test-1", "use": "sig", "alg": "RS256"})
       json.dump({"keys": [jwk]}, open(f"{out}/jwks.json", "w"))
-      claims = {"iss": "${issuerUrl}", "aud": "garret", "sub": "client-builder", "exp": 4102444800}
+      claims = {"iss": "${issuerUrl}", "aud": "garret", "sub": "client", "exp": 4102444800}
       open(f"{out}/token", "w").write(jwt.encode(claims, key, algorithm="RS256", headers={"kid": "test-1"}))
       EOF
     '';
-  issuer = pkgs.writeText "garret-test-issuer.py" ''
-    import json
-    from http.server import BaseHTTPRequestHandler, HTTPServer
-
-    TOKEN = open("${oidc}/token").read()
-
-    class Issuer(BaseHTTPRequestHandler):
-        def reply(self, value):
-            body = json.dumps(value).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def do_GET(self):  # discovery
-            self.reply({
-                "token_endpoint": "${issuerUrl}/token",
-                "device_authorization_endpoint": "${issuerUrl}/device",
-            })
-
-        def do_POST(self):  # the token endpoint, whatever the grant
-            self.rfile.read(int(self.headers.get("Content-Length", 0)))
-            self.reply({"access_token": TOKEN, "token_type": "Bearer"})
-
-    HTTPServer(("127.0.0.1", 8090), Issuer).serve_forever()
-  '';
 
   # A fixed key, set in the gateway's environment rather than created, so the
   # credentials file can be static.
@@ -84,8 +54,7 @@ in
     imports = [ self.nixosModules.pusher self.nixosModules.puller ];
 
     virtualisation.memorySize = 2048;
-    networking.firewall.allowedTCPPorts = [ 8080 ];
-    environment.systemPackages = [ packages.garret-admin pkgs.curl ];
+    environment.systemPackages = [ packages.garret packages.garret-admin pkgs.curl ];
     environment.etc = {
       "garret/signing-key" = {
         source = signingKey;
@@ -96,6 +65,11 @@ in
       "garret/s3.env".text = ''
         AWS_ACCESS_KEY_ID=${s3KeyId}
         AWS_SECRET_ACCESS_KEY=${s3Secret}
+      '';
+      "garret/client.toml".text = ''
+        endpoint = "http://127.0.0.1:8080"
+        [oidc]
+        audience = "garret"
       '';
     };
 
@@ -114,7 +88,6 @@ in
     services.garret = {
       pusher = {
         enable = true;
-        listen = "0.0.0.0:8080";
         inherit s3;
         signingKeyFiles = [ "/etc/garret/signing-key" ];
         oidc = [{ issuer = issuerUrl; audience = "garret"; jwks_url = "${oidc}/jwks.json"; }];
@@ -129,46 +102,9 @@ in
     };
   };
 
-  nodes.builder = {
-    imports = [ self.nixosModules.watcher ];
-
-    environment.etc."garret/watcher-secret" = {
-      text = "secret";
-      mode = "0400";
-    };
-    systemd.services.garret-test-issuer = {
-      wantedBy = [ "multi-user.target" ];
-      before = [ "garret-watcher.service" ];
-      serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 ${issuer}";
-    };
-
-    # The client accepts plain http only to loopback, so the watcher reaches
-    # the Pusher through a local forward rather than by the `cache` hostname.
-    systemd.services.garret-test-forward = {
-      wantedBy = [ "multi-user.target" ];
-      before = [ "garret-watcher.service" ];
-      serviceConfig.ExecStart = "${pkgs.socat}/bin/socat TCP-LISTEN:8080,bind=127.0.0.1,fork,reuseaddr TCP:cache:8080";
-    };
-
-    services.garret.watcher = {
-      enable = true;
-      endpoint = "http://127.0.0.1:8080";
-      oidc = {
-        issuer = issuerUrl;
-        clientId = "builder";
-        clientSecretFile = "/etc/garret/watcher-secret";
-        audience = "garret";
-      };
-      # An hour: only the wake socket can get the push below done in time.
-      pollIntervalSeconds = 3600;
-    };
-  };
-
   testScript = ''
     def as_puller(cmd):
         return f"runuser -u garret-puller -- {cmd}"
-
-    start_all()
 
     cache.wait_for_unit("versitygw.service")
     cache.wait_until_succeeds(
@@ -192,22 +128,18 @@ in
         cache.fail(as_puller("garret-admin status"))
         cache.succeed("garret-admin status")
 
-    with subtest("the watcher pushes a new path and the Puller serves it back"):
-        builder.wait_for_unit("garret-watcher.service")
-        builder.wait_until_succeeds("test -S /run/garret/watch.sock")
-        path = builder.succeed(
+    with subtest("a pushed path is stored and served back"):
+        path = cache.succeed(
             "head -c 65536 /dev/urandom > /tmp/blob && nix-store --add /tmp/blob"
         ).strip()
-        builder.succeed(f"${packages.garret}/bin/garret enqueue --socket /run/garret/watch.sock {path}")
-        # Poll the narinfo, not `nix store verify`: nix caches a miss for an
-        # hour, so a verify that ran before the push landed would never pass.
-        hash_part = path.removeprefix("/nix/store/")[:32]
-        cache.wait_until_succeeds(
-            f"curl -fsS http://127.0.0.1:8081/{hash_part}.narinfo", timeout=120
+        nix_command = "NIX_CONFIG='extra-experimental-features = nix-command'"
+        cache.succeed(
+            f"{nix_command} GARRET_TOKEN=$(cat ${oidc}/token)"
+            f" garret --config /etc/garret/client.toml push {path}"
         )
         key = cache.succeed("garret-admin key show /etc/garret/signing-key").strip()
         cache.succeed(
-            "nix --extra-experimental-features nix-command store verify"
+            f"{nix_command} nix store verify"
             f" --store http://127.0.0.1:8081 --option trusted-public-keys '{key}' {path}"
         )
 

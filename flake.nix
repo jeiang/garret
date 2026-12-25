@@ -117,7 +117,6 @@
       nixosModules = {
         pusher = import ./nix/pusher.nix self;
         puller = import ./nix/puller.nix self;
-        watcher = import ./nix/watcher.nix self;
       };
 
       # The same gates as `just check` and `just test`, over the shared

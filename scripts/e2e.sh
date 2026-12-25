@@ -228,31 +228,6 @@ nix copy --from "$puller_url" --to "$dest" "$path" \
 diff <(cat "$dest/$path") <(cat "$path")
 diff <(cat "$dest/$leaf") <(cat "$leaf")
 
-say "browse API"
-# Anonymous pull must keep working while browse demands a token.
-code=$(curl -s -o /dev/null -w '%{http_code}' "$puller_url/api/v1/objects")
-echo "  browse without a token -> $code"
-[ "$code" = "401" ] || { echo "browse must require OIDC, got $code"; exit 1; }
-
-authed() { curl -sf -H "Authorization: Bearer $GARRET_TOKEN" "$@"; }
-authed "$puller_url/api/v1/objects?limit=50" > "$root/objects.json"
-python3 -c "
-import json, sys
-page = json.load(open('$root/objects.json'))
-names = sorted(o['name'] for o in page['objects'])
-print('  objects:', names)
-assert 'garret-e2e-root' in names and 'garret-e2e-leaf' in names, names
-"
-authed "$puller_url/api/v1/objects?q=leaf" | grep -q garret-e2e-leaf
-authed "$puller_url/api/v1/objects/$hash" | grep -q '"pushed_by"'
-
-leaf_hash=$(basename "$leaf" | cut -c1-32)
-garret tree "$hash" | tee "$root/tree.out"
-grep -q "garret-e2e-leaf" "$root/tree.out"
-# The leaf's referrer is the root — the reverse index, end to end.
-authed "$puller_url/api/v1/objects/$leaf_hash/referrers" | grep -q "garret-e2e-root"
-garret list leaf | grep -q garret-e2e-leaf
-
 say "client UX: discovery, whoami, use, json"
 # Discovery must stay anonymous. It is registered after the auth layer, and
 # that placement is the only thing keeping it public — if someone reorders the
@@ -334,16 +309,6 @@ assert events[-1]['failed'] == 0, events
 assert events[0]['missing'] == len(paths), (events[0], paths)
 print('  events:', [e['event'] for e in events])
 "
-garret --json list leaf | python3 -c "
-import json, sys
-# Pass-through: the browse API's own schema, not a client re-shaping of it.
-assert 'objects' in json.load(sys.stdin)
-"
-garret --json tree "$hash" | python3 -c "
-import json, sys
-assert json.load(sys.stdin)['children'], 'tree must carry the leaf'
-"
-
 say "GitHub Actions tokens: a rejected token is renewed and the request retried"
 # A stand-in for the runner's OIDC endpoint. Its first token is already
 # expired and every later one is valid, so the push succeeds only if the
@@ -413,8 +378,8 @@ say "client UX: completions need no config, other commands say how to make one"
 "$bin"/garret --config "$root/absent.toml" completions fish > "$root/garret.fish"
 [ -s "$root/garret.fish" ] || { echo "completions must work without a config"; exit 1; }
 grep -q "garret" "$root/garret.fish"
-if "$bin"/garret --config "$root/absent.toml" list 2>"$root/noconfig.err"; then
-  echo "list must fail without a config"; exit 1
+if "$bin"/garret --config "$root/absent.toml" whoami 2>"$root/noconfig.err"; then
+  echo "whoami must fail without a config"; exit 1
 fi
 grep -q "garret login" "$root/noconfig.err"
 
@@ -619,10 +584,10 @@ if admin backup "$root/backup.db" 2>/dev/null; then
 fi
 echo "  refuses to overwrite an existing backup"
 
-# Incident response: everything one subject pushed, by the `pushed_by` the
-# browse API shows. A dry run lists without deleting; a cutoff after every
+# Incident response: everything one subject pushed, by the `pushed_by` that
+# `show` prints. A dry run lists without deleting; a cutoff after every
 # push matches nothing; --apply removes the lot, as `delete` would.
-subject=$(authed "$puller_url/api/v1/objects/$root_hash" \
+subject=$(admin show "$root_hash" \
   | python3 -c 'import json, sys; print(json.load(sys.stdin)["pushed_by"])')
 admin delete --pushed-by "$subject" | tee "$root/pushed-by-dry.out"
 grep -q "would delete $root_hash-" "$root/pushed-by-dry.out"
@@ -740,7 +705,7 @@ say "garbage collection"
 # ride out eviction while the 12 MB path goes. Set through the
 # still-running Pusher — the restarted one starts evicting on its first tick.
 admin pin release "$hash" | grep -q "pinned release"
-garret pins | tee "$root/pins.out"
+admin pins | tee "$root/pins.out"
 grep -q "release" "$root/pins.out"
 grep -q "permanent" "$root/pins.out"
 # Pinning garbage must fail loudly, not no-op.
@@ -836,25 +801,18 @@ echo "  evicted objects: ${evicted:-0}"
 # The invariant, checked over whatever actually survived: no surviving object
 # may reference an object GC removed. Which objects go is GC's business; broken
 # closures are not.
-authed "$puller_url/api/v1/objects?limit=500" > "$root/after-gc.json"
 pushed="$hash $leaf_hash $watched_hash $woken_hash"
 GARRET_PUSHED="$pushed" python3 -c "
-import json, os, urllib.request
-token = os.environ['GARRET_TOKEN']
-survivors = {o['hash'] for o in json.load(open('$root/after-gc.json'))['objects']}
+import os, sqlite3
+db = sqlite3.connect('file:$root/garret.db?mode=ro', uri=True)
+survivors = dict(db.execute('SELECT store_path_hash, name FROM objects'))
 pushed = set(os.environ['GARRET_PUSHED'].split())
 print('  survivors:', len(survivors), 'of', len(pushed) + 1, 'pushed')
 assert survivors, 'GC evicted everything, including unreferenced roots it should have stopped at'
-for h in survivors:
-    req = urllib.request.Request(
-        f'$puller_url/api/v1/objects/{h}',
-        headers={'Authorization': f'Bearer {token}'})
-    obj = json.load(urllib.request.urlopen(req))
-    for ref in obj['references']:
-        ref_hash = ref[:32]
-        if ref_hash in pushed and ref_hash not in survivors:
-            raise SystemExit(
-                f'closure broken: {obj[\"name\"]} survives but its reference {ref} was evicted')
+for referrer, ref_hash in db.execute('SELECT referrer, reference_hash FROM object_refs'):
+    if ref_hash in pushed and ref_hash not in survivors:
+        raise SystemExit(
+            f'closure broken: {survivors[referrer]} survives but its reference {ref_hash} was evicted')
 print('  every surviving object still has its full closure')
 "
 # The pinned closure specifically must have survived the squeeze.
