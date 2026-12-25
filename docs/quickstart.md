@@ -15,9 +15,9 @@ directory if it is absent.
 
 ## Commands without a config
 
-Exactly these run without one: `garret login <url>`, `garret logout`,
-`garret completions <shell>` and `garret enqueue`. `garret login` without a URL
-needs an existing config, since there is nothing to re-authenticate against.
+Exactly these run without one: `garret login <url>`, `garret logout` and
+`garret completions <shell>`. `garret login` without a URL needs an existing
+config, since there is nothing to re-authenticate against.
 
 ## Machines without a human
 

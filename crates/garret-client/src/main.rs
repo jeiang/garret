@@ -81,18 +81,6 @@ enum Command {
         /// Persist the Watcher Cursor here instead of `[watch] cursor_path`
         #[arg(long)]
         cursor: Option<String>,
-        /// Listen for wake datagrams here instead of `[watch] socket_path`
-        #[arg(long)]
-        socket: Option<String>,
-    },
-    /// Wake a running watch-store so it polls now (the post-build-hook stub).
-    /// Exits 0 unconditionally: a hook must never block or fail the build.
-    Enqueue {
-        /// Store paths; omitted means $OUT_PATHS, as nix passes to the hook
-        paths: Vec<String>,
-        /// The watch-store wake socket
-        #[arg(long, default_value = garret_client::config::DEFAULT_SOCKET_PATH)]
-        socket: String,
     },
     /// Emit a shell completion script
     Completions {
@@ -118,9 +106,7 @@ async fn main() -> Result<()> {
 
     // Only the arms that use a config load it, first thing. `login` must run
     // before a config exists — that is the whole point of it — and
-    // `completions`/`logout` have nothing to read one for. `enqueue` runs
-    // inside the post-build-hook as whatever user nix says, so it must not
-    // depend on a readable config either — the socket default is its contract.
+    // `completions`/`logout` have nothing to read one for.
     let load = || config::load(cli.config.as_deref());
     // A server that never accepts becomes an error instead of a hang. A
     // connection that stalls once open is `push`'s to catch: reqwest's read
@@ -184,7 +170,7 @@ async fn main() -> Result<()> {
                 ),
                 false => None,
             };
-            let paths = paths_or_fallback(paths, stdin.as_deref());
+            let paths = paths_or_stdin(paths, stdin.as_deref());
             if paths.is_empty() {
                 anyhow::bail!("nothing to push");
             }
@@ -207,14 +193,13 @@ async fn main() -> Result<()> {
             full_sync,
             drain,
             cursor,
-            socket,
         } => {
             let cfg = load()?;
             let pusher = push::Pusher::from_config(&cfg, &http)?;
             // Minted once up front so a daemon that cannot authenticate exits
             // saying so, rather than failing every path it sees.
             pusher.tokens.get().await?;
-            let watcher = watcher::Watcher::from_config(&cfg, cursor, socket);
+            let watcher = watcher::Watcher::from_config(&cfg, cursor);
             if !drain {
                 watcher.run(&pusher, full_sync).await?;
             } else {
@@ -229,47 +214,20 @@ async fn main() -> Result<()> {
                 eprintln!("drained: nothing left to push");
             }
         }
-
-        Command::Enqueue { paths, socket } => enqueue(paths, &socket).await,
     }
     Ok(())
 }
 
-/// CLI paths, or the whitespace-separated `fallback` when there are none:
-/// nix's `$OUT_PATHS` for enqueue (`post-build-hook` runs its program with no
-/// arguments), stdin for push.
-fn paths_or_fallback(args: Vec<String>, fallback: Option<&str>) -> Vec<String> {
+/// CLI paths, or the whitespace-separated `stdin` when there are none.
+fn paths_or_stdin(args: Vec<String>, stdin: Option<&str>) -> Vec<String> {
     if !args.is_empty() {
         return args;
     }
-    fallback
+    stdin
         .unwrap_or_default()
         .split_whitespace()
         .map(str::to_owned)
         .collect()
-}
-
-/// `garret enqueue` — one datagram per invocation, then exit 0 no matter what.
-/// The wake socket is only an optimization: on any failure the watcher's next
-/// poll still pushes the paths, so a loud stderr line is the whole story.
-async fn enqueue(args: Vec<String>, socket: &str) {
-    let paths = paths_or_fallback(args, std::env::var("OUT_PATHS").ok().as_deref());
-    if paths.is_empty() {
-        eprintln!("garret enqueue: no paths given and $OUT_PATHS is empty; nothing to do");
-        return;
-    }
-    let payload = paths.join(" ");
-    let send = async {
-        tokio::net::UnixDatagram::unbound()?
-            .send_to(payload.as_bytes(), socket)
-            .await
-    };
-    if let Err(e) = send.await {
-        eprintln!(
-            "garret enqueue: could not wake watch-store at {socket}: {e}; \
-             the paths will be picked up on its next poll"
-        );
-    }
 }
 
 /// `garret login` — the only command that can create a config, which is why it
@@ -451,18 +409,18 @@ mod tests {
     fn argv_wins_over_the_whitespace_separated_fallback() {
         let argv = vec!["/nix/store/aaa-x".to_owned()];
         assert_eq!(
-            paths_or_fallback(argv.clone(), Some("/nix/store/bbb-y")),
+            paths_or_stdin(argv.clone(), Some("/nix/store/bbb-y")),
             argv
         );
         assert_eq!(
-            paths_or_fallback(vec![], Some(" /nix/store/aaa-x  /nix/store/bbb-y ")),
+            paths_or_stdin(vec![], Some(" /nix/store/aaa-x  /nix/store/bbb-y ")),
             ["/nix/store/aaa-x", "/nix/store/bbb-y"]
         );
         assert_eq!(
-            paths_or_fallback(vec![], Some("/nix/store/aaa-x\n/nix/store/bbb-y\n")),
+            paths_or_stdin(vec![], Some("/nix/store/aaa-x\n/nix/store/bbb-y\n")),
             ["/nix/store/aaa-x", "/nix/store/bbb-y"]
         );
-        assert!(paths_or_fallback(vec![], None).is_empty());
-        assert!(paths_or_fallback(vec![], Some("  ")).is_empty());
+        assert!(paths_or_stdin(vec![], None).is_empty());
+        assert!(paths_or_stdin(vec![], Some("  ")).is_empty());
     }
 }

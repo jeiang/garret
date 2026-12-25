@@ -74,6 +74,7 @@ jobs:
       # consumers actually install (`#garret`) and the NixOS modules run by
       # default (`garret-pusher`, `garret-puller`). Each is its own store path,
       # so a cache holding only garret-all still leaves them to be built.
+      # garret-ci is what other repositories' workflows run.
       # garret-deps is the compiled third-party dependencies: a build-time
       # input only, so no package's closure carries it, and it is listed here
       # to be pushed with the rest. With it cached, a source-only change
@@ -83,7 +84,7 @@ jobs:
         run: |
           nix build --print-build-logs --print-out-paths \
             .#garret-all .#garret .#garret-pusher .#garret-puller .#garret-admin \
-            .#garret-deps \
+            .#garret-ci .#garret-deps \
             > out-paths.txt
 
       - name: Show what was built

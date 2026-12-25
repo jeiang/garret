@@ -23,6 +23,7 @@ Pin a revision with `github:jeiang/garret/<rev>#garret` to keep a fixed version.
 | `garret-puller` | The Puller service |
 | `garret-admin` | The admin CLI |
 | `garret-bench` | The load harness |
+| `garret-ci` | Pushes what a CI job builds; see [Push as built in CI](client.md#push-as-built-in-ci) |
 | `garret-deps` | Compiled third-party dependencies; a build-time input only |
 
 The NixOS modules `services.garret.pusher` and `services.garret.puller` default

@@ -383,12 +383,15 @@ if "$bin"/garret --config "$root/absent.toml" whoami 2>"$root/noconfig.err"; the
 fi
 grep -q "garret login" "$root/noconfig.err"
 
-say "store watcher"
-# The cursor bootstraps at MAX(id), so only paths built *after* this starts
-# are pushed — that is the whole point of the bootstrap rule.
-"$bin"/garret --config "$root/client.toml" watch-store > "$root/watch.log" 2>&1 &
-watch_pid=$!
-sleep 2
+say "garret-ci: pushes what a job builds as it builds, and the rest at the end"
+mkdir "$root/ci"
+ci() {
+  RUNNER_TEMP="$root/ci" GARRET_ENDPOINT="$pusher_url" GARRET_AUDIENCE=garret \
+    GARRET_PUBLIC_KEY="$pubkey" PATH="$(realpath "$bin"):$PATH" scripts/garret-ci.sh "$@"
+}
+# The cursor starts at MAX(id), so only paths built *after* this are pushed —
+# that is the whole point of the bootstrap rule.
+ci start
 watched=$(fixture watched)
 watched_hash=$(basename "$watched" | cut -c1-32)
 echo "  built $watched"
@@ -396,50 +399,30 @@ for _ in $(seq 40); do
   curl -sf "$puller_url/$watched_hash.narinfo" >/dev/null 2>&1 && break
   sleep 0.5
 done
-kill $watch_pid 2>/dev/null || true
 curl -sf "$puller_url/$watched_hash.narinfo" >/dev/null || {
-  echo "watcher never pushed the new path"; sed -n '1,40p' "$root/watch.log"; exit 1; }
-echo "  watcher pushed it without being asked"
+  echo "watcher never pushed the new path"; cat "$root/ci/garret-watch.log"; exit 1; }
+echo "  pushed it without being asked"
 # .drv paths must never be pushed.
 drv_hash=$(basename "$(nix path-info --derivation "$watched" 2>/dev/null || echo x-x)" | cut -c1-32)
 if curl -sf "$puller_url/$drv_hash.narinfo" >/dev/null 2>&1; then
   echo "watcher pushed a .drv, which the filter must exclude"; exit 1
 fi
-
-say "wake socket: enqueue pushes without waiting for the poll"
-# A 300s poll interval means the only way the path can appear within the 10s
-# budget below is the wake datagram — the poll cannot take credit.
-sed 's/poll_interval_secs = 1/poll_interval_secs = 300/' "$root/client.toml" \
-  > "$root/client-wake.toml"
-echo "socket_path = \"$root/watch.sock\"" >> "$root/client-wake.toml"
-"$bin"/garret --config "$root/client-wake.toml" watch-store > "$root/wake.log" 2>&1 &
-wake_pid=$!
-sleep 2
-[ -S "$root/watch.sock" ] || {
-  echo "watcher never bound the wake socket"; sed -n '1,40p' "$root/wake.log"; exit 1; }
-woken=$(fixture woken)
-woken_hash=$(basename "$woken" | cut -c1-32)
-echo "  built $woken"
-"$bin"/garret enqueue --socket "$root/watch.sock" "$woken"
-for _ in $(seq 20); do
-  curl -sf "$puller_url/$woken_hash.narinfo" >/dev/null 2>&1 && break
-  sleep 0.5
-done
-kill $wake_pid 2>/dev/null || true
-curl -sf "$puller_url/$woken_hash.narinfo" >/dev/null || {
-  echo "enqueue never woke the watcher"; sed -n '1,40p' "$root/wake.log"; exit 1; }
-echo "  enqueue woke the watcher; pushed well inside the poll interval"
-# The hook contract: exit 0 even when nothing is listening.
-"$bin"/garret enqueue --socket "$root/no-such.sock" "$woken" 2>/dev/null || {
-  echo "enqueue must exit 0 when the socket is dead"; exit 1; }
-echo "  enqueue exits 0 against a dead socket"
+late=$(fixture late)
+late_hash=$(basename "$late" | cut -c1-32)
+echo "$late" > "$root/ci/garret-outputs"
+ci finish
+curl -sf "$puller_url/$late_hash.narinfo" >/dev/null || {
+  echo "garret-ci finish left a built path behind"; exit 1; }
+if kill -0 "$(cat "$root/ci/garret-watch.pid")" 2>/dev/null; then
+  echo "garret-ci finish left the watcher running"; exit 1
+fi
+echo "  a path built just before the end is pushed too, and the watcher is gone"
 
 say "drain: CI's last step pushes what the watcher has not, and fails loudly"
 # The CI shape: watch-store runs through the build, is killed, and
 # `watch-store --drain` pushes the rest. Here the daemon runs against a Pusher
 # that cannot be reached, so its push fails and the path is the drain's.
 sed -e 's/watcher-cursor/drain-cursor/' "$root/client.toml" > "$root/client-drain.toml"
-echo "socket_path = \"$root/drain.sock\"" >> "$root/client-drain.toml"
 sed 's|^endpoint = .*|endpoint = "http://127.0.0.1:1"|' "$root/client-drain.toml" \
   > "$root/client-drain-dead.toml"
 drain() { "$bin"/garret --config "$root/client-drain.toml" watch-store --drain; }
@@ -606,7 +589,7 @@ done
 echo "  dry run lists, future cutoff matches nothing, --apply deletes the subject's pushes"
 # Everything the token pushed is gone; put it back so the GC stage below
 # still has the big path to evict and the watched closures to check.
-garret push "$path" "$big" "$jsonpath" "$watched" "$woken" >/dev/null
+garret push "$path" "$big" "$jsonpath" "$watched" "$late" >/dev/null
 
 say "closure completeness: in-progress is waited out, and a re-check restores a lost dependency"
 # Another pusher holds the root in-progress while the push starts, and the
@@ -801,7 +784,7 @@ echo "  evicted objects: ${evicted:-0}"
 # The invariant, checked over whatever actually survived: no surviving object
 # may reference an object GC removed. Which objects go is GC's business; broken
 # closures are not.
-pushed="$hash $leaf_hash $watched_hash $woken_hash"
+pushed="$hash $leaf_hash $watched_hash $late_hash"
 GARRET_PUSHED="$pushed" python3 -c "
 import os, sqlite3
 db = sqlite3.connect('file:$root/garret.db?mode=ro', uri=True)
