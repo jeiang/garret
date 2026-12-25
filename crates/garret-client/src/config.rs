@@ -130,7 +130,7 @@ pub struct Oidc {
 }
 
 fn jobs() -> NonZeroUsize {
-    NonZeroUsize::new(8).unwrap()
+    NonZeroUsize::new(16).unwrap()
 }
 
 fn zstd_level() -> i32 {

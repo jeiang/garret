@@ -247,7 +247,6 @@ jobs:
           mkdir -p ~/.config/garret
           cat > ~/.config/garret/config.toml <<EOF
           endpoint = "${{ vars.GARRET_ENDPOINT }}"
-          jobs = ${{ vars.GARRET_JOBS || 8 }}
 
           [oidc]
           issuer = "https://token.actions.githubusercontent.com"
