@@ -13,8 +13,7 @@ diagnoses a broken setup.
 | `garret doctor [path]` | Layer-by-layer diagnosis; with a path, one negotiation answers "is this cached" |
 | `garret use [--print]` | Adds the Puller to the user's `nix.conf` as a substituter; exits 1 if nix ignores that file |
 | `garret push [paths…] [-j N] [--dry-run] [--no-upstream-filter]` | Pushes the full closure of each path, minus paths an upstream cache already signs. With no paths and a non-terminal stdin, reads whitespace-separated paths until EOF, so `nix build --print-out-paths \| garret push` works. A path that is not valid in the local store fails the push, naming it |
-| `garret watch-store [--full-sync] [--drain] [--cursor <path>] [--socket <path>]` | Watcher daemon; `--drain` pushes what is left and exits; `--cursor` and `--socket` override `[watch] cursor_path` and `[watch] socket_path` |
-| `garret enqueue [paths…] [--socket <path>]` | Wakes a running `watch-store` to poll now; paths default to `$OUT_PATHS`, for use as nix's `post-build-hook`. Always exits 0 |
+| `garret watch-store [--full-sync] [--drain] [--cursor <path>]` | Watcher daemon; `--drain` pushes what is left and exits; `--cursor` overrides `[watch] cursor_path` |
 | `garret completions <shell>` | Prints a bash, zsh or fish completion script |
 
 `--config <path>` is global and overrides the config file for every command that
@@ -42,7 +41,6 @@ edits `$XDG_CONFIG_HOME/nix/nix.conf` with the same fallback.
 | `[oidc] client_secret_file` | optional |
 | `[oidc] resource` | unset; an RFC 8707 resource indicator, sent only when set |
 | `[watch] cursor_path` | `/var/lib/garret/watcher-cursor` |
-| `[watch] socket_path` | `/run/garret/watch.sock` |
 | `[watch] nix_db` | `/nix/var/nix/db/db.sqlite` |
 | `[watch] poll_interval_secs` | 30 |
 | `[watch] max_attempts` | 5 |
@@ -174,20 +172,14 @@ been uploaded.
 
 ## Store watcher
 
-`garret watch-store` pushes store paths as they are built.
+`garret watch-store` pushes store paths as they are built: every
+`[watch] poll_interval_secs` it asks the local Nix database what is new.
 
 - **Cursor.** A persisted position in the local Nix database's history of
   validated paths. Catch-up after downtime, the initial scan and an offline
   backlog are all "the cursor is old". When no cursor file exists it starts at
   the newest path, so only new paths push; `--full-sync` walks history from the
   beginning instead.
-- **Wake socket.** A unix datagram socket at `[watch] socket_path`, mode 0666.
-  Any datagram means "poll now", and bursts coalesce into one early poll.
-  `garret enqueue` is the sender, registered as nix's `post-build-hook`, so
-  pushes start the moment a build finishes. A socket left by an earlier run is
-  replaced; anything else at the path is refused rather than deleted. A bind
-  failure only warns, and `enqueue` exits 0 even when nothing listens: a hook
-  must never block or fail a build.
 - **Batching.** Each poll, and each drain chunk of 500, is one batch: the paths
   that pass the filters go through a single non-recursive `nix path-info`, then
   a single negotiation naming the batch plus its direct references, and only the
@@ -215,83 +207,50 @@ been uploaded.
   any failed. Run it after stopping the daemon, which shares the cursor. With no
   cursor it refuses rather than guessing where to start, unless `--full-sync`.
 
-### Hook setup
-
-`post-build-hook` takes a bare program with no arguments, so it cannot name
-`garret enqueue` directly. Write a wrapper:
-
-```sh
-#!/bin/sh
-exec garret enqueue
-```
-
-and set `post-build-hook = /path/to/that-script` in `nix.conf`.
-
 ## Push as built in CI
 
 A job that fails late should still leave behind everything it built, so the next
-run substitutes it. The shape: the hook wakes a background `watch-store` as each
-build finishes, and an always-run last step stops it and drains. No secret is
-needed: on a GitHub Actions runner with `id-token: write`, garret mints its push
-tokens from the runner, and `oidc.issuer` is not required.
+run substitutes it. The `garret-ci` package does that in two steps: `start` runs
+a `watch-store` in the background, and `finish`, which always runs, stops it and
+drains. No secret is needed: on a GitHub Actions runner with `id-token: write`,
+garret mints its push tokens from the runner.
 
 ```yaml
 permissions:
   contents: read
   id-token: write # garret mints push tokens from the runner
 
+env:
+  GARRET_CI: github:jeiang/garret/<rev>#garret-ci
+  GARRET_ENDPOINT: https://push.cache.example
+  GARRET_AUDIENCE: garret
+  GARRET_PUBLIC_KEY: cache.example-1:…
+
 steps:
   - uses: actions/checkout@v5
-
-  # Before nix is installed: the hook must exist before the first build,
-  # and must succeed while garret itself is not installed yet.
-  - name: Write garret's post-build hook
-    run: |
-      cat > "$RUNNER_TEMP/garret-hook" <<EOF
-      #!/bin/sh
-      [ -x "$RUNNER_TEMP/garret/bin/garret" ] || exit 0
-      exec "$RUNNER_TEMP/garret/bin/garret" enqueue --socket "$RUNNER_TEMP/garret.sock"
-      EOF
-      chmod +x "$RUNNER_TEMP/garret-hook"
 
   - uses: cachix/install-nix-action@v31
     with:
       extra_nix_config: |
-        experimental-features = nix-command flakes
-        post-build-hook = ${{ runner.temp }}/garret-hook
+        extra-substituters = https://cache.example
+        extra-trusted-public-keys = ${{ env.GARRET_PUBLIC_KEY }}
 
   - name: Start pushing as paths are built
-    run: |
-      nix build --out-link "$RUNNER_TEMP/garret" github:jeiang/garret#garret
-      cat > "$RUNNER_TEMP/garret.toml" <<EOF
-      endpoint = "https://push.cache.example"
+    run: nix run "$GARRET_CI" -- start
 
-      [oidc]
-      issuer = "https://token.actions.githubusercontent.com"
-      audience = "garret"
-
-      [watch]
-      cursor_path = "$RUNNER_TEMP/garret-cursor"
-      socket_path = "$RUNNER_TEMP/garret.sock"
-      EOF
-      nohup "$RUNNER_TEMP/garret/bin/garret" --config "$RUNNER_TEMP/garret.toml" \
-        watch-store > "$RUNNER_TEMP/garret-watch.log" 2>&1 &
-      echo $! > "$RUNNER_TEMP/garret-watch.pid"
-      # The cursor appears once it has authenticated and bootstrapped.
-      for _ in $(seq 30); do [ -s "$RUNNER_TEMP/garret-cursor" ] && exit 0; sleep 1; done
-      cat "$RUNNER_TEMP/garret-watch.log"; exit 1
-
-  - run: nix build .#everything
+  - run: nix build .#everything --print-out-paths > "$RUNNER_TEMP/garret-outputs"
 
   - name: Push whatever the watcher has not
     if: always()
-    run: |
-      pid=$(cat "$RUNNER_TEMP/garret-watch.pid")
-      kill "$pid" || true
-      # It exits once its uploads in flight finish.
-      while kill -0 "$pid" 2>/dev/null; do sleep 1; done
-      "$RUNNER_TEMP/garret/bin/garret" --config "$RUNNER_TEMP/garret.toml" watch-store --drain
+    run: nix run "$GARRET_CI" -- finish
 ```
+
+`GARRET_AUDIENCE` is the `audience` the Pusher's GitHub Actions issuer expects.
+`finish` also pushes the closures of the store paths in
+`$RUNNER_TEMP/garret-outputs`, one per line, when the job writes that file. The
+watcher skips paths the cache already signed, so this is what marks an unchanged
+closure as still in use. Both steps exit non-zero when they fail; add
+`continue-on-error: true` where a cache outage must not fail the job.
 
 ## Doctor
 

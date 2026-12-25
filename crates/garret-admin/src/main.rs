@@ -11,7 +11,7 @@ use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use clap::{Parser, Subcommand};
 use garret_common::{
     PUSH_GRACE_HOURS,
-    admin::{DEFAULT_ADMIN_SOCKET, FsckReport, Pin, Repair, Request, Response},
+    admin::{DEFAULT_ADMIN_SOCKET, FsckReport, Pin, Request, Response},
     human_bytes, unix_now,
 };
 use tokio::{
@@ -98,9 +98,6 @@ enum Command {
         /// Compare DB `file_size` against the S3 object's actual size
         #[arg(long)]
         verify_sizes: bool,
-        /// Reject new pushes and wait for uploads to drain before repairing
-        #[arg(long, requires = "repair")]
-        quiesce: bool,
         /// Machine-readable output
         #[arg(long)]
         json: bool,
@@ -325,17 +322,12 @@ async fn main() -> Result<()> {
         Command::Fsck {
             repair,
             verify_sizes,
-            quiesce,
             json,
         } => match request(
             &cli.socket,
             Request::Fsck {
                 verify_sizes,
-                repair: match (repair, quiesce) {
-                    (false, _) => Repair::No,
-                    (true, false) => Repair::Live,
-                    (true, true) => Repair::Quiesced,
-                },
+                repair,
             },
         )
         .await?
@@ -417,7 +409,6 @@ fn print_fsck_report(report: &FsckReport, repair: bool) {
         size_mismatches,
         orphans,
         repaired,
-        quiesce_drained,
     } = report;
     if dangling.is_empty() {
         println!("dangling rows: none");
@@ -454,9 +445,6 @@ fn print_fsck_report(report: &FsckReport, repair: bool) {
 
     if repair {
         println!("repaired {repaired} row(s)");
-    }
-    if *quiesce_drained == Some(false) {
-        println!("quiesce timed out waiting for uploads to drain — no repair was performed");
     }
 }
 

@@ -14,7 +14,6 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags, params};
-use tokio::net::UnixDatagram;
 use tokio_util::sync::CancellationToken;
 
 use garret_common::hash_of_store_path;
@@ -38,9 +37,6 @@ pub struct Watcher {
     /// Push attempts per path in one process, the first included, before the
     /// watcher leaves it on the failed list for a restart or a drain.
     max_attempts: u32,
-    /// Where the wake socket listens; `garret enqueue` pokes it to collapse
-    /// push latency from `poll_interval` to "right after the build".
-    socket_path: PathBuf,
 }
 
 /// Why a newly-valid path might not be worth pushing.
@@ -285,54 +281,10 @@ fn log_failure(path: &str, spent: u32, max: u32) {
     }
 }
 
-/// Binds the wake socket `garret enqueue` datagrams land on. A stale socket
-/// from an unclean shutdown is unlinked first, so the only warning-worthy
-/// failure left is a real one (usually: the directory is not writable by this
-/// user, or something other than a socket sits at `path`).
-fn bind_wake_socket(path: &std::path::Path) -> Result<UnixDatagram> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating socket directory {parent:?}"))?;
-    }
-    garret_common::remove_stale_socket(path)
-        .with_context(|| format!("unlinking stale socket {path:?}"))?;
-    let socket =
-        UnixDatagram::bind(path).with_context(|| format!("binding wake socket {path:?}"))?;
-    // 0666: the socket carries no authority. A datagram only makes the watcher
-    // poll its own cursor early, which the poll timer does anyway, and
-    // single-user installs run the hook as the building user.
-    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o666))
-        .with_context(|| format!("setting permissions on {path:?}"))?;
-    Ok(socket)
-}
-
-/// Sleeps until `interval` elapses or a wake datagram arrives, whichever comes
-/// first. Bursts coalesce: whatever queued is drained before returning, so a
-/// hook firing fifty times costs one early poll.
-async fn wait_for_wake(socket: Option<&UnixDatagram>, interval: Duration) {
-    let Some(socket) = socket else {
-        return tokio::time::sleep(interval).await;
-    };
-    let mut buf = [0u8; 4096];
-    tokio::select! {
-        _ = tokio::time::sleep(interval) => {}
-        received = socket.recv(&mut buf) => {
-            if let Ok(n) = received {
-                tracing::debug!(payload = %String::from_utf8_lossy(&buf[..n]), "woken by enqueue");
-            }
-            while socket.try_recv(&mut buf).is_ok() {}
-        }
-    }
-}
-
 impl Watcher {
-    /// The Watcher `cfg`'s `[watch]` table describes; `cursor_path` and
-    /// `socket_path` override it, as the `--cursor` and `--socket` flags do.
-    pub fn from_config(
-        cfg: &crate::config::Config,
-        cursor_path: Option<String>,
-        socket_path: Option<String>,
-    ) -> Self {
+    /// The Watcher `cfg`'s `[watch]` table describes; `cursor_path` overrides
+    /// it, as the `--cursor` flag does.
+    pub fn from_config(cfg: &crate::config::Config, cursor_path: Option<String>) -> Self {
         let watch = &cfg.watch;
         Self {
             nix_db: watch.nix_db.clone(),
@@ -349,9 +301,6 @@ impl Watcher {
                 own_keys: cfg.public_keys.clone(),
             },
             max_attempts: watch.max_attempts.get(),
-            socket_path: socket_path
-                .unwrap_or_else(|| watch.socket_path.clone())
-                .into(),
         }
     }
 
@@ -387,21 +336,6 @@ impl Watcher {
         write_cursor(&self.cursor_path, cursor)?;
         tracing::info!(cursor, full_sync, "store watcher starting");
 
-        // The socket is an optimization, never a reason the backstop won't
-        // run: without it every path is still pushed, just up to poll_interval
-        // later.
-        let wake = match bind_wake_socket(&self.socket_path) {
-            Ok(socket) => Some(socket),
-            Err(e) => {
-                tracing::warn!(
-                    socket = ?self.socket_path,
-                    "wake socket unavailable; `garret enqueue` will be a no-op \
-                     and pushes trail builds by up to the poll interval: {e:#}"
-                );
-                None
-            }
-        };
-
         let mut failed = FailedList::load(&self.cursor_path)?;
 
         while !stop.is_cancelled() {
@@ -409,7 +343,7 @@ impl Watcher {
             let Some(newest) = batch.last().map(|entry| entry.id) else {
                 self.retry_failed(pusher, &mut failed, &stop).await?;
                 tokio::select! {
-                    _ = wait_for_wake(wake.as_ref(), self.poll_interval) => {}
+                    _ = tokio::time::sleep(self.poll_interval) => {}
                     _ = stop.cancelled() => {}
                 }
                 continue;
@@ -682,39 +616,6 @@ mod tests {
             )),
             None
         );
-    }
-
-    /// Real time: under a paused clock tokio auto-advances past the 30 s sleep
-    /// before the IO driver reports the queued datagram.
-    #[tokio::test]
-    async fn a_wake_datagram_cuts_the_sleep_short() {
-        let dir = crate::testing::scratch_dir();
-        let sock_path = dir.join("watch.sock");
-        let socket = bind_wake_socket(&sock_path).unwrap();
-
-        // Silence: the full interval elapses.
-        let start = std::time::Instant::now();
-        wait_for_wake(Some(&socket), Duration::from_millis(50)).await;
-        assert!(start.elapsed() >= Duration::from_millis(50));
-
-        // A burst of wakes: returns long before the interval, drained to empty.
-        let sender = UnixDatagram::unbound().unwrap();
-        sender
-            .send_to(b"/nix/store/aaa-x", &sock_path)
-            .await
-            .unwrap();
-        sender
-            .send_to(b"/nix/store/bbb-y", &sock_path)
-            .await
-            .unwrap();
-        let start = std::time::Instant::now();
-        wait_for_wake(Some(&socket), Duration::from_secs(30)).await;
-        assert!(start.elapsed() < Duration::from_secs(5));
-        let mut buf = [0u8; 16];
-        assert!(socket.try_recv(&mut buf).is_err(), "burst must be drained");
-
-        // Rebinding over the live socket file is the stale-socket dance.
-        bind_wake_socket(&sock_path).unwrap();
     }
 
     #[test]

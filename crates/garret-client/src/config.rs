@@ -71,10 +71,6 @@ pub struct Watch {
     /// before it stops retrying and leaves the path on the failed list for a
     /// restart or a drain.
     pub max_attempts: NonZeroU32,
-    /// Where the wake socket listens; `garret enqueue` (the post-build-hook
-    /// stub) pokes it so a fresh build is polled for immediately instead of
-    /// after `poll_interval_secs`.
-    pub socket_path: String,
 }
 
 impl Default for Watch {
@@ -86,7 +82,6 @@ impl Default for Watch {
             upstream_keys: None,
             exclude_patterns: Vec::new(),
             max_attempts: NonZeroU32::new(5).unwrap(),
-            socket_path: DEFAULT_SOCKET_PATH.into(),
         }
     }
 }
@@ -94,10 +89,6 @@ impl Default for Watch {
 fn upstream_keys() -> Vec<String> {
     vec!["cache.nixos.org-1".into()]
 }
-
-/// The default wake-socket path, shared with `garret enqueue`'s `--socket`
-/// default so both ends agree with zero configuration.
-pub const DEFAULT_SOCKET_PATH: &str = "/run/garret/watch.sock";
 
 /// Which issuer to get tokens from, and what to ask it for.
 #[derive(Debug, Deserialize)]

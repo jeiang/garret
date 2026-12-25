@@ -453,7 +453,7 @@ mod tests {
         assert!(!db::exists(&gc.conn.lock(), &r).unwrap());
         assert_eq!(
             in_flight.claim(&r).err(),
-            Some(inflight::Refused::Deleting),
+            Some(inflight::Kind::Delete),
             "an upload got in before the blob delete"
         );
 
@@ -636,7 +636,7 @@ mod tests {
         held.await.unwrap();
         assert_eq!(
             in_flight.claim(&o).err(),
-            Some(inflight::Refused::Deleting),
+            Some(inflight::Kind::Delete),
             "an upload got in before the blob delete"
         );
 

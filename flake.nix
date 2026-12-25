@@ -108,6 +108,11 @@
         garret-puller = only pkgs "garret-puller";
         garret-admin = only pkgs "garret-admin";
         garret-bench = only pkgs "garret-bench";
+        garret-ci = pkgs.writeShellApplication {
+          name = "garret-ci";
+          runtimeInputs = [ (only pkgs "garret") ];
+          text = builtins.readFile ./scripts/garret-ci.sh;
+        };
         # Build-time only: nothing at run time references it, but pushing it
         # lets a source-only change start from compiled dependencies.
         garret-deps = garretDeps pkgs;

@@ -266,7 +266,7 @@ struct Error {
     /// What the caller sees as `{"error": ...}`.
     message: String,
     /// The `garret_uploads_failed_total` reason. `None` for policy answers
-    /// (shed, quiescing, deleting): they come before an upload starts.
+    /// (shed, deleting): they come before an upload starts.
     reason: Option<&'static str>,
     /// Sends `Retry-After: 1`, so the client backs off on the server's
     /// terms.
@@ -442,17 +442,6 @@ async fn missing_paths(
     Ok(Json(missing))
 }
 
-/// The answer to a push while `fsck --repair --quiesce` holds the gate. With
-/// `Retry-After` the client waits it out on its deadline instead of
-/// spending retries during a drain of up to [`fsck::QUIESCE_TIMEOUT`].
-fn quiescing() -> Error {
-    metrics::counter!("garret_upload_skipped_total", "reason" => "quiescing").increment(1);
-    Error::retry_after(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "cache is quiescing for fsck --repair --quiesce",
-    )
-}
-
 #[tracing::instrument(
     name = "upload", level = "debug",
     skip_all,
@@ -464,13 +453,6 @@ async fn upload(
     axum::Extension(subject): axum::Extension<Subject>,
     body: Body,
 ) -> Result<Response, Error> {
-    // Checked before anything else: `fsck --repair --quiesce` needs new
-    // pushes rejected outright while it drains and repairs.
-    // Only a fast path; the claim below is the gate a drain relies on.
-    if state.in_flight.is_quiescing() {
-        return Err(quiescing());
-    }
-
     // The hash becomes the DB key and the S3 key, so it is checked before
     // either sees it — and before a byte of the body is read.
     if !is_store_hash(&hash) {
@@ -498,7 +480,7 @@ async fn upload(
         // Second pusher for the same path: first writer wins. The loser is
         // told `in-progress` and asks again later — this upload may
         // yet fail — rather than racing to overwrite an identical blob.
-        Err(inflight::Refused::Uploading) => {
+        Err(inflight::Kind::Upload) => {
             metrics::counter!("garret_upload_skipped_total", "reason" => "in-progress")
                 .increment(1);
             return Ok((StatusCode::OK, Json(UploadAck::InProgress)).into_response());
@@ -506,16 +488,13 @@ async fn upload(
         // GC, `delete` or prune has removed the row and not yet the blob: a
         // blob uploaded now would go with it. By the retry the path
         // is simply missing.
-        Err(inflight::Refused::Deleting) => {
+        Err(inflight::Kind::Delete) => {
             metrics::counter!("garret_upload_skipped_total", "reason" => "deleting").increment(1);
             return Err(Error::retry_after(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "this path is being deleted; retry",
             ));
         }
-        // Quiesce began after the early check: refused here, under the same
-        // lock the drain counts uploads by.
-        Err(inflight::Refused::Quiescing) => return Err(quiescing()),
     };
 
     // The row may have landed between the first check and the claim: an
@@ -730,28 +709,6 @@ mod tests {
     use super::*;
     use crate::pusher::state::testing::{open_db, test_state};
 
-    /// The quiescing check sits before the idempotency check, the upload
-    /// semaphore and the in-flight claim — this exercises it in isolation,
-    /// with no upload machinery reached. `Retry-After` keeps the client
-    /// waiting rather than spending retries.
-    #[tokio::test]
-    async fn quiescing_rejects_a_push_before_anything_else() {
-        let state = test_state(open_db()).await;
-        let _quiesce = state.in_flight.quiesce();
-
-        let response = upload(
-            State(state),
-            Path("a".repeat(32)),
-            axum::Extension(Subject("test#user".into())),
-            Body::empty(),
-        )
-        .await
-        .expect_err("quiescing must reject the push")
-        .into_response();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
-    }
-
     /// Past the upload cap the push is shed before its body is read, with a
     /// Retry-After the client waits out (backpressure).
     #[tokio::test]
@@ -795,7 +752,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_non_quiescing_push_reaches_the_idempotency_check() {
+    async fn a_push_of_a_held_path_is_answered_without_its_body() {
         let mut conn = open_db();
         let hash = "a".repeat(32);
         db::insert_object(&mut conn, &crate::testing::object(&hash), 0).unwrap();

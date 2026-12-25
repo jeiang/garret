@@ -7,7 +7,7 @@ use std::{sync::Arc, time::Duration};
 use crate::{db, inflight::InFlight, storage};
 use anyhow::Result;
 use garret_common::{
-    admin::{FsckReport, FsckRow, FsckSizeMismatch, Repair, Response},
+    admin::{FsckReport, FsckRow, FsckSizeMismatch, Response},
     unix_now,
 };
 use parking_lot::Mutex;
@@ -15,33 +15,20 @@ use rusqlite::Connection;
 
 use crate::pusher::state::{AppState, db_run};
 
-/// Ceiling on how long `--quiesce` waits for in-flight uploads to drain.
-pub const QUIESCE_TIMEOUT: Duration = Duration::from_secs(300);
-
 /// Runs one fsck pass: lists the bucket, then reads the rows it needs, in
 /// that order per range — a push landing in the gap between the two listings
 /// looks exactly like the dangling-row race the in-flight/age guards exist to
 /// close. Both sides are paged and merged in key order, so neither is ever
 /// fully materialized. Classifies the difference and repairs if asked. Rows
 /// and blobs younger than `grace` (the GC orphan grace) may be mid-push and
-/// are never findings; a quiesced repair waits at most `quiesce_timeout` for
-/// uploads to drain.
+/// are never findings.
 pub async fn run(
     state: &AppState,
     grace: Duration,
-    quiesce_timeout: Duration,
     verify_sizes: bool,
-    repair: Repair,
+    repair: bool,
 ) -> Result<Response> {
     metrics::counter!("garret_fsck_runs_total").increment(1);
-
-    // Held to the end of `run`, however it returns: dropping the guard
-    // reopens the gate unless another quiesce still holds it.
-    let guard = (repair == Repair::Quiesced).then(|| state.in_flight.quiesce());
-    let quiesce_drained = match &guard {
-        Some(guard) => Some(guard.drain(quiesce_timeout).await),
-        None => None,
-    };
 
     let now = unix_now();
     let mut lister = state.storage.list_blobs();
@@ -75,9 +62,7 @@ pub async fn run(
     metrics::gauge!("garret_fsck_findings", "kind" => "size_mismatch")
         .set(size_mismatches.len() as f64);
 
-    // A timed-out drain means the live signal was never trustworthy enough
-    // to delete rows on — report the findings, but repair nothing.
-    let repaired = if repair != Repair::No && quiesce_drained != Some(false) {
+    let repaired = if repair {
         apply_repair(&state.conn, &findings.rows).await?
     } else {
         0
@@ -88,7 +73,6 @@ pub async fn run(
         size_mismatches,
         orphans,
         repaired,
-        quiesce_drained,
     }))
 }
 
@@ -479,41 +463,23 @@ mod tests {
         .await
     }
 
-    /// A quiesced repair whose drain times out reports it and deletes
-    /// nothing, though the row is dangling; a live repair deletes it and
-    /// reports no drain at all.
+    /// Both modes find the dangling row; only a repair deletes it.
     #[tokio::test]
-    async fn a_quiesce_that_cannot_drain_repairs_nothing() {
+    async fn only_a_repair_deletes_a_dangling_row() {
         let mut conn = open_db();
         let hash = "a".repeat(32);
         db::insert_object(&mut conn, &object(&hash), unix_now() - 2 * 86400).unwrap();
         let state = test_state_with_storage(conn, empty_bucket().await).await;
-        let fsck = |repair| run(&state, GRACE, Duration::from_millis(50), false, repair);
 
-        let upload = state.in_flight.claim(&"b".repeat(32)).unwrap();
-        let Response::Fsck(FsckReport {
-            dangling,
-            repaired,
-            quiesce_drained,
-            ..
-        }) = fsck(Repair::Quiesced).await.unwrap()
-        else {
-            panic!("not an fsck response");
-        };
-        assert_eq!((dangling.len(), repaired), (1, 0));
-        assert_eq!(quiesce_drained, Some(false));
-        assert!(db::exists(&state.conn.lock(), &hash).unwrap());
-        drop(upload);
-
-        let Response::Fsck(FsckReport {
-            repaired,
-            quiesce_drained,
-            ..
-        }) = fsck(Repair::Live).await.unwrap()
-        else {
-            panic!("not an fsck response");
-        };
-        assert_eq!((repaired, quiesce_drained), (1, None));
-        assert!(!db::exists(&state.conn.lock(), &hash).unwrap());
+        for repair in [false, true] {
+            let Response::Fsck(report) = run(&state, GRACE, false, repair).await.unwrap() else {
+                panic!("not an fsck response");
+            };
+            assert_eq!(
+                (report.dangling.len(), report.repaired),
+                (1, usize::from(repair))
+            );
+            assert_eq!(db::exists(&state.conn.lock(), &hash).unwrap(), !repair);
+        }
     }
 }

@@ -124,16 +124,7 @@ async fn dispatch(request: Request, state: &AppState) -> Response {
         Request::Fsck {
             verify_sizes,
             repair,
-        } => {
-            fsck::run(
-                state,
-                state.orphan_grace,
-                fsck::QUIESCE_TIMEOUT,
-                verify_sizes,
-                repair,
-            )
-            .await
-        }
+        } => fsck::run(state, state.orphan_grace, verify_sizes, repair).await,
         Request::Prune { before, dry_run } => prune(state, before, dry_run).await,
         Request::DeletePushedBy {
             subject,

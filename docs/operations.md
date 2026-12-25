@@ -95,7 +95,7 @@ before the request is sent, so a typo fails loudly instead of coming back as
 ## fsck
 
 ```
-garret-admin fsck [--repair] [--verify-sizes] [--quiesce] [--json]
+garret-admin fsck [--repair] [--verify-sizes] [--json]
 ```
 
 Audits the database against the bucket. It reports dangling rows (a row with no
@@ -104,13 +104,10 @@ category, rows whose recorded size disagrees with the stored object.
 
 The default is a dry run. `--repair` deletes dangling and size-mismatched rows;
 it never deletes an S3 object, so a size-mismatched row's blob is left for the
-orphan sweep. Only the row the listing saw is deleted: a row that changed since
-is skipped and not counted as repaired.
-
-`--quiesce` shuts the upload gate, answers new uploads with 503 and
-`Retry-After: 1`, and waits for in-flight uploads to drain before repairing. The
-drain is bounded at a fixed 300 seconds — there is no flag or config key for it
-— and a timed-out drain repairs nothing and reports `quiesce_drained: false`.
+orphan sweep. It is safe while clients push: a row younger than
+`orphan_grace_secs`, or whose path is being uploaded or deleted, is not a
+finding, and a row that changed since the listing is skipped and not counted as
+repaired.
 
 `--json` emits the report plus `ok`, and exits 1 when the run is not ok.
 
@@ -150,8 +147,8 @@ To restore a copy that is older than the bucket:
 1. Stop both services. Put the copy in place of `dbPath`, owned by `garret`, and
    delete any `-wal` and `-shm` files beside it.
 2. Start **only the Pusher**, with its push endpoint unreachable to clients.
-3. `garret-admin fsck --repair --verify-sizes --quiesce` deletes the rows whose
-   blobs were evicted after the backup, and rows whose blob a later delete and
+3. `garret-admin fsck --repair --verify-sizes` deletes the rows whose blobs were
+   evicted after the backup, and rows whose blob a later delete and
    re-push replaced with one of a different size.
 4. Start the Puller.
 5. Once every restored row is older than `orphan_grace_secs`, run step 3 again,
