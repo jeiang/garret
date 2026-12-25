@@ -29,7 +29,7 @@ edits `$XDG_CONFIG_HOME/nix/nix.conf` with the same fallback.
 | Key | Default |
 |---|---|
 | `endpoint` | required |
-| `jobs` | 8 |
+| `jobs` | 16 |
 | `zstd_level` | 3 |
 | `max_retries` | 5 |
 | `upload_idle_secs` | 300 |
