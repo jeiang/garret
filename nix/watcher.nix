@@ -123,10 +123,10 @@ in
       wantedBy = [ "multi-user.target" ];
       after = [ "network-online.target" "nix-daemon.service" ];
       wants = [ "network-online.target" ];
-      # Pushing runs `nix path-info` and `nix nar dump-path`. Through the
-      # daemon: the sandbox leaves /nix/var read-only, and a root client
-      # would otherwise open the store directly. The nix-command feature is
-      # enabled for these commands only, not in the host's nix.conf.
+      # Pushing runs `nix path-info`. Through the daemon: the sandbox leaves
+      # /nix/var read-only, and a root client would otherwise open the store
+      # directly. The nix-command feature is enabled for this command only,
+      # not in the host's nix.conf.
       path = [ config.nix.package ];
       environment = {
         NIX_REMOTE = "daemon";

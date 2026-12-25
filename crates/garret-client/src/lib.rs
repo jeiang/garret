@@ -10,6 +10,7 @@ pub mod discovery;
 pub mod doctor;
 pub mod files;
 pub mod http;
+mod nar;
 pub mod nixconf;
 pub mod push;
 #[cfg(test)]

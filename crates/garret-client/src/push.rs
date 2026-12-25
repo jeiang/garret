@@ -2,7 +2,8 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    process::Stdio,
+    io::{self, BufWriter, Write},
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -11,7 +12,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use async_compression::{Level, tokio::bufread::ZstdEncoder, zstd::CParameter};
+use bytes::Bytes;
 use futures::{StreamExt, stream};
 use garret_common::{
     Preamble, hash_of_store_path,
@@ -21,14 +22,13 @@ use indicatif::{MultiProgress, ProgressBar, ProgressBarIter, ProgressStyle};
 use reqwest::{Body, StatusCode};
 use serde::Deserialize;
 use serde_json::json;
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, BufReader},
-    process::Command,
-    time::Instant,
-};
-use tokio_util::{io::ReaderStream, sync::CancellationToken};
+use tokio::{process::Command, sync::mpsc, time::Instant};
+use tokio_util::sync::CancellationToken;
 
-use crate::http::{ensure_success, error_detail};
+use crate::{
+    http::{ensure_success, error_detail},
+    nar,
+};
 
 /// Where push output goes.
 ///
@@ -247,8 +247,8 @@ impl Report {
         }
     }
 
-    /// Counts NAR bytes as they are read, *before* compression — the units the
-    /// bar's total is denominated in.
+    /// Counts NAR bytes as they reach `writer`, *before* compression — the
+    /// units the bar's total is denominated in.
     ///
     /// A retried path is re-read and so counted twice, nudging the bar past its
     /// total — routinely while an `in-progress` path is polled, since each poll
@@ -256,10 +256,10 @@ impl Report {
     /// correcting it would mean threading a per-attempt counter through the
     /// body stream to decrement on error; the bar clamps its display, so it is
     /// left alone.
-    fn wrap<R: AsyncRead + Unpin>(&self, reader: R) -> ProgressBarIter<R> {
+    fn wrap<W: Write>(&self, writer: W) -> ProgressBarIter<W> {
         match &self.bar {
-            Some(bar) => bar.clone().wrap_async_read(reader),
-            None => ProgressBar::hidden().wrap_async_read(reader),
+            Some(bar) => bar.wrap_write(writer),
+            None => ProgressBar::hidden().wrap_write(writer),
         }
     }
 }
@@ -774,10 +774,12 @@ impl Pusher {
             ca: info.ca.clone(),
         };
 
-        // `nix nar dump-path` → zstd → the wire, never landing whole in memory.
-        let mut dump = Command::new("nix");
-        dump.args(["nar", "dump-path", &info.path]);
-        let nar = compressed_nar(dump, report, self.zstd_level, zstd_workers(info.nar_size))?;
+        let nar = compressed_nar(
+            info.path.clone().into(),
+            report.clone(),
+            self.zstd_level,
+            zstd_workers(info.nar_size),
+        );
 
         let framed = preamble.to_framed()?;
         let body = stream::once(async move { Ok::<_, std::io::Error>(bytes::Bytes::from(framed)) })
@@ -1054,59 +1056,57 @@ fn zstd_workers(nar_size: i64) -> u32 {
     std::thread::available_parallelism().map_or(0, |n| n.get() as u32)
 }
 
-/// Streams `dump`'s stdout through zstd, then fails the stream if `dump` exited
-/// non-zero.
+/// Bytes per body chunk, and per write into the encoder: smaller ones cost a
+/// syscall and a body frame each over a multi-hundred-MB NAR.
+const CHUNK: usize = 256 * 1024;
+
+/// Streams the zstd-compressed NAR of `path`, never holding it whole. Reading
+/// and compressing run on a blocking thread that waits while the upload is two
+/// chunks behind.
 ///
-/// A dump that dies part-way (the path GC'd locally since `nix path-info`, a
-/// daemon error) still closes its stdout, so the encoder would seal a valid
-/// zstd frame around a truncated NAR. The server rejects that as a NarHash
-/// mismatch, but with a `400` that hides the cause. An error as the
-/// stream's last item instead aborts the request before the body ends, so the
-/// push fails with the dump's own error.
+/// A path that cannot be read (GC'd locally since `nix path-info`, say) ends
+/// the stream with an error, which aborts the request, so the push fails with
+/// that cause instead of the server's NarHash mismatch.
 fn compressed_nar(
-    mut dump: Command,
-    report: &Report,
+    path: PathBuf,
+    report: Report,
     zstd_level: i32,
     zstd_workers: u32,
-) -> Result<impl futures::Stream<Item = std::io::Result<bytes::Bytes>> + use<>> {
-    let mut child = dump
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("running `nix nar dump-path`")?;
-    let stdout = child.stdout.take().expect("stdout was piped");
-    let mut stderr = child.stderr.take().expect("stderr was piped");
-    // Drained alongside stdout, not after it: a child blocked writing to a
-    // full stderr pipe would never close stdout. The head is what explains the
-    // failure; the rest is discarded.
-    let stderr = tokio::spawn(async move {
-        let mut head = Vec::new();
-        let _ = (&mut stderr).take(4096).read_to_end(&mut head).await;
-        let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
-        head
-    });
-    // Counted here, before the encoder, so the ticks are in the same units as
-    // the bar's total.
-    let encoder = ZstdEncoder::with_quality_and_params(
-        BufReader::with_capacity(256 * 1024, report.wrap(stdout)),
-        Level::Precise(zstd_level),
-        &[CParameter::nb_workers(zstd_workers)],
-    );
-    let exit = stream::once(async move {
-        let status = child.wait().await?;
-        if status.success() {
-            return Ok(None);
+) -> impl futures::Stream<Item = io::Result<Bytes>> {
+    let (chunks, mut body) = mpsc::channel(2);
+    tokio::task::spawn_blocking(move || {
+        let compress = || {
+            let out = BufWriter::with_capacity(CHUNK, Chunks(chunks.clone()));
+            let mut zstd = zstd::Encoder::new(out, zstd_level)?;
+            zstd.multithread(zstd_workers)?;
+            let mut nar = BufWriter::with_capacity(CHUNK, report.wrap(&mut zstd));
+            nar::write(&path, &mut nar)?;
+            nar.flush()?;
+            drop(nar);
+            zstd.finish()?.flush()
+        };
+        if let Err(e) = compress() {
+            let error = io::Error::new(e.kind(), format!("reading {}: {e}", path.display()));
+            let _ = chunks.blocking_send(Err(error));
         }
-        let stderr = stderr.await.unwrap_or_default();
-        Err(std::io::Error::other(format!(
-            "`nix nar dump-path` failed ({status}): {}",
-            String::from_utf8_lossy(&stderr).trim()
-        )))
-    })
-    .filter_map(|end: std::io::Result<Option<bytes::Bytes>>| async move { end.transpose() });
-    // 256 KiB reads and chunks: the 8 KiB defaults cost a syscall and a body
-    // frame per 8 KiB of a multi-hundred-MB NAR.
-    Ok(ReaderStream::with_capacity(encoder, 256 * 1024).chain(exit))
+    });
+    stream::poll_fn(move |cx| body.poll_recv(cx))
+}
+
+/// Sends each write as one body chunk; fails once the request is gone.
+struct Chunks(mpsc::Sender<io::Result<Bytes>>);
+
+impl Write for Chunks {
+    fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
+        self.0
+            .blocking_send(Ok(Bytes::copy_from_slice(chunk)))
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// How long the server asked us to wait: a 429 shed, or a 503 that carries
@@ -1565,33 +1565,15 @@ mod tests {
         assert!(!connection_dropped(&std::fmt::Error));
     }
 
-    fn sh(script: &str) -> Command {
-        let mut command = Command::new("sh");
-        command.args(["-c", script]);
-        command
-    }
-
     #[tokio::test]
-    async fn a_failed_dump_fails_the_body_instead_of_ending_it() {
-        let items: Vec<_> = compressed_nar(
-            sh("printf 'partial nar'; echo 'path is not valid' >&2; exit 3"),
-            &Report::plain(),
-            3,
-            0,
-        )
-        .unwrap()
-        .collect()
-        .await;
+    async fn an_unreadable_path_fails_the_body_instead_of_ending_it() {
+        let items: Vec<_> = compressed_nar("/absent".into(), Report::plain(), 3, 0)
+            .collect()
+            .await;
         let (last, streamed) = items.split_last().unwrap();
         assert!(streamed.iter().all(Result::is_ok));
         let error = last.as_ref().unwrap_err().to_string();
-        assert!(error.contains("path is not valid"), "{error}");
-
-        let items: Vec<_> = compressed_nar(sh("printf nar"), &Report::plain(), 3, 0)
-            .unwrap()
-            .collect()
-            .await;
-        assert!(items.iter().all(Result::is_ok));
+        assert!(error.contains("/absent"), "{error}");
     }
 
     /// The Negotiation answers with hashes; only the batch's own entries that
